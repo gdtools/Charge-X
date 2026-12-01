@@ -266,6 +266,9 @@ git push origin v1.1.0
 
 Release 页面会附上 `Charge-X-v1.1.0.apk` 和自动生成的变更说明。
 
+未配置 `RELEASE_KEYSTORE_BASE64` 等 Secrets 时，Tag 构建会回退到 debug 签名；
+配置后会使用稳定签名。两种方式都会由 CI 构建 APK 并上传到对应 Release。
+
 ## CSV 格式 / CSV Export
 
 UTF-8 BOM，逗号分隔，时间按本地时区：

@@ -71,4 +71,4 @@ dependencies {
     testImplementation 'junit:junit:4.13.2'
 }
 
-// 普通 CI 构建可用 debug key 验证；Tag 发布的稳定签名校验由 .github/workflows/android.yml 负责。
+// 普通 CI 与 Tag 构建都优先使用 Secrets 中的稳定签名；未配置时回退 debug key。
