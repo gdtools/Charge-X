@@ -80,6 +80,31 @@ public final class PowerMath {
         return mv * (double) ua / 1e9;
     }
 
+    /**
+     * 未插电、系统也没报在充电时，电池只可能放电，把正号强行拉回负号。
+     *
+     * 部分机型 current_now 给的是绝对值，STATUS 又常年 UNKNOWN，
+     * 只按 status 归一的话，拔掉充电器后读数仍是正的，看着像还在充电。
+     */
+    public static long forceDischargeWhenUnplugged(long ua, int plugged, int status) {
+        if (ua == Long.MIN_VALUE || ua <= 0) return ua;
+        if (plugged != 0) return ua;
+        if (status == STATUS_CHARGING || status == STATUS_FULL) return ua;
+        return -ua;
+    }
+
+    /**
+     * 图表用的充电速度 W：只在充电时给值，其余时段返回 NaN。
+     *
+     * 刻意返回 NaN 而不是 0：图表把 NaN 当作断点，未充电的时段是「留空」，
+     * 既不会画出一条贴底的假 0 线，也不会出现 0 以下的面积。
+     */
+    public static float chargeSpeedW(float volt, float amp) {
+        float w = volt * amp;
+        if (Float.isNaN(w)) return Float.NaN;
+        return w > 0f ? w : Float.NaN;
+    }
+
     public static double mvToVolt(long mv) {
         return mv / 1000.0;
     }

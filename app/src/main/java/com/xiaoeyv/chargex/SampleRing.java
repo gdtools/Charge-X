@@ -12,19 +12,21 @@ public final class SampleRing {
     private final float[] volt = new float[CAPACITY];
     private final float[] amp = new float[CAPACITY];
     private final float[] temp = new float[CAPACITY];
-    private final byte[] charging = new byte[CAPACITY];
-    /** 电量百分比 0..100，-1 表示该帧无电量数据（用于充满时间外推） */
+    /** 原始 BatteryManager 状态码，CSV 需要区分 full / not_charging / charging */
+    private final byte[] status = new byte[CAPACITY];
+    /** 电量百分比 0..100，-1 表示该帧无电量数据（用于充满时间外推与 CSV） */
     private final byte[] level = new byte[CAPACITY];
 
     private int size;
     private int head; // 下一个写入位置
 
-    public synchronized void add(long timeMs, double v, double a, double t, boolean isCharging, int levelPercent) {
+    public synchronized void add(long timeMs, double v, double a, double t,
+                                 int statusCode, int levelPercent) {
         ts[head] = timeMs;
         volt[head] = (float) v;
         amp[head] = (float) a;
         temp[head] = Double.isNaN(t) ? Float.NaN : (float) t;
-        charging[head] = (byte) (isCharging ? 1 : 0);
+        status[head] = (byte) statusCode;
         level[head] = (byte) (levelPercent < 0 || levelPercent > 100 ? -1 : levelPercent);
         head = (head + 1) % CAPACITY;
         if (size < CAPACITY) size++;
@@ -78,7 +80,7 @@ public final class SampleRing {
      * 把最近的 n 个点按 时间正序 拷进调用方复用的数组，返回实际条数。
      * 图表每帧调用，避免任何内存分配。
      */
-    public synchronized int copyRecent(long[] outTs, float[] outV, float[] outA, float[] outT, byte[] outCharging) {
+    public synchronized int copyRecent(long[] outTs, float[] outV, float[] outA, float[] outT) {
         int n = Math.min(size, outTs.length);
         int start = (head - n + CAPACITY) % CAPACITY;
         for (int i = 0; i < n; i++) {
@@ -87,9 +89,53 @@ public final class SampleRing {
             outV[i] = volt[idx];
             outA[i] = amp[idx];
             outT[i] = temp[idx];
-            outCharging[i] = charging[idx];
         }
         return n;
+    }
+
+    /**
+     * 按时间窗口取点，窗口内点太多时按等间隔抽稀到 outTs.length。
+     * 这样 5 分钟/15 分钟/1 小时共用同一组固定数组，不会因为拉长时间窗口
+     * 把每一帧的绘制点数从 300 涨到 3600。
+     *
+     * @param cutoffMs 只取时间戳 >= cutoffMs 的点
+     * @return 实际写入条数，按时间正序
+     */
+    public synchronized int copyWindow(long cutoffMs, long[] outTs,
+                                       float[] outV, float[] outA, float[] outT) {
+        if (size == 0 || outTs.length < 2) return 0;
+
+        int start = (head - size + CAPACITY) % CAPACITY;
+        int first = 0;
+        while (first < size && ts[(start + first) % CAPACITY] < cutoffMs) {
+            first++;
+        }
+        int count = size - first;
+        if (count <= 0) return 0;
+
+        int max = outTs.length;
+        if (count <= max) {
+            for (int i = 0; i < count; i++) {
+                int idx = (start + first + i) % CAPACITY;
+                outTs[i] = ts[idx];
+                outV[i] = volt[idx];
+                outA[i] = amp[idx];
+                outT[i] = temp[idx];
+            }
+            return count;
+        }
+
+        // 首尾都保留，中间等间隔抽稀；Math.round 保证最后一项落在最后一个样本上。
+        double step = (count - 1.0) / (max - 1.0);
+        for (int i = 0; i < max; i++) {
+            int offset = first + (int) Math.round(i * step);
+            int idx = (start + offset) % CAPACITY;
+            outTs[i] = ts[idx];
+            outV[i] = volt[idx];
+            outA[i] = amp[idx];
+            outT[i] = temp[idx];
+        }
+        return max;
     }
 
     /** 导出用：返回按时间正序的副本 */
@@ -102,7 +148,8 @@ public final class SampleRing {
             s.volt[i] = volt[idx];
             s.amp[i] = amp[idx];
             s.temp[i] = temp[idx];
-            s.charging[i] = charging[idx];
+            s.status[i] = status[idx];
+            s.level[i] = level[idx];
         }
         return s;
     }
@@ -113,7 +160,8 @@ public final class SampleRing {
         public final float[] volt;
         public final float[] amp;
         public final float[] temp;
-        public final byte[] charging;
+        public final byte[] status;
+        public final byte[] level;
 
         Snapshot(int n) {
             this.size = n;
@@ -121,7 +169,8 @@ public final class SampleRing {
             this.volt = new float[n];
             this.amp = new float[n];
             this.temp = new float[n];
-            this.charging = new byte[n];
+            this.status = new byte[n];
+            this.level = new byte[n];
         }
     }
 }

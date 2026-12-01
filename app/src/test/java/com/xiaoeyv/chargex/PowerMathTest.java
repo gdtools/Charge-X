@@ -20,6 +20,39 @@ public class PowerMathTest {
     }
 
     @Test
+    public void chargeSpeedOnlyCoversChargingSegments() {
+        // 充电 4.2V × 2A：8.4W
+        assertEquals(8.4f, PowerMath.chargeSpeedW(4.2f, 2.0f), 1e-4f);
+        // 放电 4.0V × -0.5A：不给值，曲线在这里断开
+        // （既不能画负值，也不能画成一条贴底的假 0 线）
+        assertTrue(Float.isNaN(PowerMath.chargeSpeedW(4.0f, -0.5f)));
+        // 静置 0 安培：同样断开
+        assertTrue(Float.isNaN(PowerMath.chargeSpeedW(4.1f, 0f)));
+        // 无数据：仍然是 NaN
+        assertTrue(Float.isNaN(PowerMath.chargeSpeedW(Float.NaN, 1f)));
+        assertTrue(Float.isNaN(PowerMath.chargeSpeedW(4.2f, Float.NaN)));
+    }
+
+    @Test
+    public void unpluggedCurrentIsForcedToDischarge() {
+        // 拔掉电源、status 又是 UNKNOWN：正号必须拉回负号
+        assertEquals(-500_000L, PowerMath.forceDischargeWhenUnplugged(500_000L, 0,
+                PowerMath.STATUS_UNKNOWN));
+        // 系统明确报放电：本来就是负的，不动
+        assertEquals(-500_000L, PowerMath.forceDischargeWhenUnplugged(-500_000L, 0,
+                PowerMath.STATUS_DISCHARGING));
+        // 插着电：不能乱改符号
+        assertEquals(2_000_000L, PowerMath.forceDischargeWhenUnplugged(2_000_000L, 1,
+                PowerMath.STATUS_CHARGING));
+        // 插着电但状态未知：也不猜，保留原值
+        assertEquals(300_000L, PowerMath.forceDischargeWhenUnplugged(300_000L, 2,
+                PowerMath.STATUS_UNKNOWN));
+        // 无数据不能变成 0
+        assertEquals(Long.MIN_VALUE, PowerMath.forceDischargeWhenUnplugged(Long.MIN_VALUE, 0,
+                PowerMath.STATUS_UNKNOWN));
+    }
+
+    @Test
     public void unitConversion() {
         assertEquals(4.2, PowerMath.mvToVolt(4200), EPS);
         assertEquals(1.5, PowerMath.uaToAmp(1_500_000), EPS);
@@ -83,7 +116,9 @@ public class PowerMathTest {
     public void ringKeepsOrderAndOverflows() {
         SampleRing ring = new SampleRing();
         for (int i = 0; i < 10; i++) {
-            ring.add(1000L + i, 4.0 + i * 0.01, 1.0 + i, 30.0 + i, i % 2 == 0, 50 + i);
+            ring.add(1000L + i, 4.0 + i * 0.01, 1.0 + i, 30.0 + i,
+                    i % 2 == 0 ? PowerMath.STATUS_CHARGING : PowerMath.STATUS_DISCHARGING,
+                    50 + i);
         }
         assertEquals(10, ring.size());
 
@@ -91,8 +126,7 @@ public class PowerMathTest {
         float[] v = new float[8];
         float[] a = new float[8];
         float[] t = new float[8];
-        byte[] ch = new byte[8];
-        int n = ring.copyRecent(ts, v, a, t, ch);
+        int n = ring.copyRecent(ts, v, a, t);
         assertEquals(8, n);
         // 最近 8 条，时间正序：i = 2..9
         assertEquals(1002L, ts[0]);
@@ -110,7 +144,7 @@ public class PowerMathTest {
         SampleRing ring = new SampleRing();
         int total = SampleRing.CAPACITY + 5;
         for (int i = 0; i < total; i++) {
-            ring.add(i, 4.0, 1.0, 30.0, true, 60);
+            ring.add(i, 4.0, 1.0, 30.0, PowerMath.STATUS_CHARGING, 60);
         }
         assertEquals(SampleRing.CAPACITY, ring.size());
 
@@ -118,13 +152,62 @@ public class PowerMathTest {
         float[] v = new float[SampleRing.CAPACITY];
         float[] a = new float[SampleRing.CAPACITY];
         float[] t = new float[SampleRing.CAPACITY];
-        byte[] ch = new byte[SampleRing.CAPACITY];
-        int n = ring.copyRecent(ts, v, a, t, ch);
+        int n = ring.copyRecent(ts, v, a, t);
         assertEquals(SampleRing.CAPACITY, n);
         assertEquals(5L, ts[0]);                       // 最旧的被覆盖
         assertEquals(total - 1, ts[SampleRing.CAPACITY - 1]);
         assertEquals(5L, ring.firstTs());
         assertEquals(total - 1, ring.lastTs());
+    }
+
+    @Test
+    public void copyWindowDecimatesAndKeepsLatest() {
+        SampleRing ring = new SampleRing();
+        long base = 1_700_000_000_000L;
+        for (int i = 0; i < 600; i++) {
+            ring.add(base + i * 1000L, 4.0, 1.0, 30.0,
+                    PowerMath.STATUS_CHARGING, 50);
+        }
+
+        long cutoff = base + 500_000L;
+        long[] ts = new long[50];
+        float[] v = new float[50];
+        float[] a = new float[50];
+        float[] t = new float[50];
+        int n = ring.copyWindow(cutoff, ts, v, a, t);
+
+        assertEquals(50, n);
+        assertTrue(ts[0] >= cutoff);
+        assertEquals(base + 599_000L, ts[49]);
+        for (int i = 1; i < n; i++) {
+            assertTrue(ts[i] > ts[i - 1]);
+        }
+    }
+
+    @Test
+    public void switchingWindowDoesNotConsumeRingData() {
+        SampleRing ring = new SampleRing();
+        long base = 1_700_000_000_000L;
+        for (int i = 0; i < 700; i++) {
+            ring.add(base + i * 1000L, 4.0, 1.0, 30.0,
+                    PowerMath.STATUS_CHARGING, 50);
+        }
+        int before = ring.size();
+
+        long[] shortTs = new long[40];
+        float[] shortV = new float[40];
+        float[] shortA = new float[40];
+        float[] shortT = new float[40];
+        ring.copyWindow(base + 500_000L, shortTs, shortV, shortA, shortT);
+
+        // 时间窗只是“读”，不能把 Ring 里的旧数据删掉
+        assertEquals(before, ring.size());
+
+        long[] allTs = new long[700];
+        float[] allV = new float[700];
+        float[] allA = new float[700];
+        float[] allT = new float[700];
+        assertEquals(700, ring.copyWindow(0L, allTs, allV, allA, allT));
     }
 
     @Test

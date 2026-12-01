@@ -4,12 +4,14 @@ package com.xiaoeyv.chargex;
 public final class Reading {
 
     public long timeMs;
-    /** 电压 V */
-    public double volt;
-    /** 电流 A，约定：充电为正、放电为负 */
-    public double amp;
+    /** 单调时钟 ms（elapsedRealtime），用于健康度积分；无效时为 -1 */
+    public long elapsedMs = -1L;
+    /** 电压 V；首帧前为 NaN，绝不编造 0 */
+    public double volt = Double.NaN;
+    /** 电流 A，约定：充电为正、放电为负；无效时 NaN */
+    public double amp = Double.NaN;
     /** 温度 °C，无效时 NaN */
-    public double tempC;
+    public double tempC = Double.NaN;
 
     public int status = PowerMath.STATUS_UNKNOWN;
     public int plugged;
@@ -30,6 +32,7 @@ public final class Reading {
 
     public void copyFrom(Reading o) {
         timeMs = o.timeMs;
+        elapsedMs = o.elapsedMs;
         volt = o.volt;
         amp = o.amp;
         tempC = o.tempC;

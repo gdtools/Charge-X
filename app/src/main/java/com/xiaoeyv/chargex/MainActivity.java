@@ -2,18 +2,29 @@ package com.xiaoeyv.chargex;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.text.Html;
+import android.text.InputType;
 import android.text.TextUtils;
+import android.text.method.LinkMovementMethod;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.View;
+import android.widget.EditText;
+import android.widget.PopupMenu;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import com.xiaoeyv.chargex.export.CsvExportCoordinator;
+import com.xiaoeyv.chargex.policy.ChargeStatePolicy;
+import com.xiaoeyv.chargex.state.AppContainer;
+import com.xiaoeyv.chargex.state.ChargeRepository;
 
 import java.text.SimpleDateFormat;
 import java.util.Date;
@@ -23,8 +34,11 @@ public class MainActivity extends Activity {
 
     private static final String PREFS = "app";
     private static final String KEY_RECORDING = "recording";
+    private static final String KEY_CHART_WINDOW = "chart_window";
     private static final int REQ_NOTIF = 101;
     private static final int REQ_EXPORT = 102;
+    /** 时间菜单里“自定义…”的 item id，和真实分钟数区分开 */
+    private static final int CUSTOM_WINDOW_ID = 1000;
 
     /* 图形色与文字色分开：浅底上绿色文字必须深一档才达 AA */
     private static final int C_ENERGY = 0xFF0E9F6E;
@@ -43,8 +57,8 @@ public class MainActivity extends Activity {
     private ChartView chart;
     private TextView tvDot, tvRecord, tvState, tvEta, tvPower;
     private TextView tvTemp, tvTempState, tvVolt, tvVoltState, tvAmp, tvAmpState;
-    private TextView tvChartTitle, tvChartHint;
-    private TextView chipPower, chipVolt, chipAmp, chipTemp;
+    private TextView tvChartTitle, tvChartHint, tvChartNote;
+    private TextView chipPower, chipVolt, chipAmp, chipTemp, chipWatt;
     private TextView btnToggle;
 
     private TextView tvHScore, tvHUnit, tvHGrade, tvHDesc;
@@ -57,7 +71,8 @@ public class MainActivity extends Activity {
     private boolean pathExpanded;
 
     private SharedPreferences prefs;
-    private String pendingCsv;
+    private AppContainer container;
+    private ChargeRepository repository;
     private int chipMetric = ChartView.METRIC_POWER;
 
     private final SimpleDateFormat clockFmt = new SimpleDateFormat("HH:mm:ss", Locale.US);
@@ -90,10 +105,12 @@ public class MainActivity extends Activity {
         tvAmpState = findViewById(R.id.tv_amp_state);
         tvChartTitle = findViewById(R.id.tv_chart_title);
         tvChartHint = findViewById(R.id.tv_chart_hint);
+        tvChartNote = findViewById(R.id.tv_chart_note);
         chipPower = findViewById(R.id.chip_power);
         chipVolt = findViewById(R.id.chip_volt);
         chipAmp = findViewById(R.id.chip_amp);
         chipTemp = findViewById(R.id.chip_temp);
+        chipWatt = findViewById(R.id.chip_watt);
         btnToggle = findViewById(R.id.btn_toggle);
 
         tvHScore = findViewById(R.id.tv_h_score);
@@ -120,13 +137,18 @@ public class MainActivity extends Activity {
         tvIPath = findViewById(R.id.tv_i_path);
 
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
-        health = HealthTracker.get(this);
+        container = ChargeXApp.from(this).container();
+        repository = container.repository();
+        health = container.health();
+        chart.setRing(repository.ring());
+        chart.setWindowMinutes(prefs.getInt(KEY_CHART_WINDOW, 5));
         meterCapacity.setMode(MeterView.MODE_CAPACITY);
         meterProgress.setMode(MeterView.MODE_PROGRESS);
-        // 记录功能被关掉时服务不会启动，这里补一次静态信息，健康卡才不会一直「待测」
-        Sampler.feedDeviceInfo(this, health);
+        // 记录关闭时服务不会启动，这里补一次静态信息；重复调用由协调器去重。
+        container.deviceProbe().ensureAsync(null);
 
         setupChips();
+        setupWindowMenu();
         setupSourceRow();
         setupButtons();
 
@@ -150,15 +172,20 @@ public class MainActivity extends Activity {
         ui.removeCallbacks(refresh);
     }
 
+    @Override
+    protected void onDestroy() {
+        ui.removeCallbacksAndMessages(null);
+        if (container != null) container.exporter().shutdown();
+        super.onDestroy();
+    }
+
     /* ---------------- 交互 ---------------- */
 
     private void setupButtons() {
         btnToggle.setOnClickListener(v -> toggleRecording());
         findViewById(R.id.btn_export).setOnClickListener(v -> doExport());
-        findViewById(R.id.btn_clear).setOnClickListener(v -> {
-            SampleStore.RING.clear();
-            Toast.makeText(this, "已清空", Toast.LENGTH_SHORT).show();
-        });
+        findViewById(R.id.btn_clear).setOnClickListener(v -> confirmRestartRecording());
+        findViewById(R.id.tv_copyright).setOnClickListener(v -> showCopyright());
     }
 
     private void setupChips() {
@@ -166,6 +193,7 @@ public class MainActivity extends Activity {
         chipVolt.setOnClickListener(v -> selectMetric(ChartView.METRIC_VOLT));
         chipAmp.setOnClickListener(v -> selectMetric(ChartView.METRIC_AMP));
         chipTemp.setOnClickListener(v -> selectMetric(ChartView.METRIC_TEMP));
+        chipWatt.setOnClickListener(v -> selectMetric(ChartView.METRIC_WATT));
         applyChips();
     }
 
@@ -180,6 +208,7 @@ public class MainActivity extends Activity {
         paintChip(chipVolt, C_INFO, C_INFO_TEXT, chipMetric == ChartView.METRIC_VOLT);
         paintChip(chipAmp, C_AMP, C_AMP_TEXT, chipMetric == ChartView.METRIC_AMP);
         paintChip(chipTemp, C_TEMP, C_TEMP_TEXT, chipMetric == ChartView.METRIC_TEMP);
+        paintChip(chipWatt, C_INFO, C_INFO_TEXT, chipMetric == ChartView.METRIC_WATT);
         chart.setMetric(chipMetric);
 
         switch (chipMetric) {
@@ -192,12 +221,124 @@ public class MainActivity extends Activity {
             case ChartView.METRIC_TEMP:
                 tvChartTitle.setText("温度变化");
                 break;
+            case ChartView.METRIC_WATT:
+                tvChartTitle.setText("功率变化");
+                break;
             default:
+                // 固定叫「充电速度」，不随插拔改名：图上是功率大小，充电时即充电速度
                 tvChartTitle.setText("充电速度");
                 break;
         }
+        // 充电速度图只画充电时段，未插电时是空档，不是一条 0 线
+        tvChartNote.setText(chipMetric == ChartView.METRIC_POWER
+                ? "按住查看读数 · 只画充电时段，未插电时留空"
+                : "按住图表可查看任意时刻的读数");
         // 单位放在标题区，纵轴刻度就只放数字，标签才能窄
-        tvChartHint.setText("近 5 分钟 · " + ChartView.unitOf(chipMetric));
+        updateChartHint();
+    }
+
+    private void setupWindowMenu() {
+        tvChartHint.setOnClickListener(v -> {
+            PopupMenu popup = new PopupMenu(this, tvChartHint);
+            int[] minutes = {5, 15, 60, 240};
+            for (int i = 0; i < minutes.length; i++) {
+                popup.getMenu().add(0, minutes[i], i, "近 " + windowLabel(minutes[i]));
+            }
+            popup.getMenu().add(0, CUSTOM_WINDOW_ID, minutes.length, "自定义…");
+            popup.setOnMenuItemClickListener(item -> {
+                if (item.getItemId() == CUSTOM_WINDOW_ID) {
+                    showCustomWindowDialog();
+                } else {
+                    applyWindowMinutes(item.getItemId());
+                }
+                return true;
+            });
+            popup.show();
+        });
+    }
+
+    private void applyWindowMinutes(int minutes) {
+        int value = Math.max(1, Math.min(240, minutes));
+        chart.setWindowMinutes(value);
+        prefs.edit().putInt(KEY_CHART_WINDOW, value).apply();
+        updateChartHint();
+    }
+
+    private void showCustomWindowDialog() {
+        final EditText input = new EditText(this);
+        input.setInputType(InputType.TYPE_CLASS_NUMBER);
+        input.setText(String.valueOf(chart.getWindowMinutes()));
+        input.setSelectAllOnFocus(true);
+        input.setHint("1–240 分钟");
+        int pad = dp(20);
+        input.setPadding(pad, dp(8), pad, dp(8));
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("自定义时间范围")
+                .setMessage("输入 1–240 分钟，图表最多保留 4 小时数据")
+                .setView(input)
+                .setPositiveButton("确定", null)
+                .setNegativeButton("取消", null)
+                .create();
+        dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener(v -> {
+                    int minutes;
+                    try {
+                        minutes = Integer.parseInt(input.getText().toString().trim());
+                    } catch (NumberFormatException e) {
+                        input.setError("请输入整数分钟");
+                        return;
+                    }
+                    if (minutes < 1 || minutes > 240) {
+                        input.setError("范围 1–240 分钟");
+                        return;
+                    }
+                    applyWindowMinutes(minutes);
+                    dialog.dismiss();
+                }));
+        dialog.show();
+    }
+
+    private void updateChartHint() {
+        tvChartHint.setText("近 " + windowLabel(chart.getWindowMinutes())
+                + " · " + ChartView.unitOf(chipMetric) + " ▾");
+    }
+
+    private static String windowLabel(int minutes) {
+        if (minutes < 60) return minutes + " 分钟";
+        if (minutes % 60 == 0) return minutes / 60 + " 小时";
+        return minutes + " 分钟";
+    }
+
+    /** 版本号从 PackageInfo 读，避免文案里写死后忘记同步 */
+    private String appVersion() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private void showCopyright() {
+        String html = "<b>Charge-X " + appVersion() + "</b><br>"
+                + "作者：xiaoeyv<br>"
+                + "GitHub：<a href=\"https://github.com/xiaoeyv/Charge-X\">"
+                + "github.com/xiaoeyv/Charge-X</a><br>"
+                + "邮箱：<a href=\"mailto:z@xiaoeyv.com\">z@xiaoeyv.com</a><br>"
+                + "许可证：MIT";
+        TextView content = new TextView(this);
+        content.setText(Html.fromHtml(html, Html.FROM_HTML_MODE_LEGACY));
+        content.setMovementMethod(LinkMovementMethod.getInstance());
+        content.setTextSize(14);
+        content.setTextColor(0xFF121820);
+        content.setLineSpacing(dp(4), 1f);
+        int pad = dp(24);
+        content.setPadding(pad, dp(8), pad, dp(8));
+        new AlertDialog.Builder(this)
+                .setTitle("版权信息")
+                .setView(content)
+                .setPositiveButton("关闭", null)
+                .show();
     }
 
     private void paintChip(TextView v, int accent, int textColor, boolean on) {
@@ -227,7 +368,7 @@ public class MainActivity extends Activity {
     /* ---------------- 电池健康 ---------------- */
 
     private void renderHealth() {
-        Reading r = SampleStore.LATEST;
+        Reading r = repository.latest();
         HealthEstimator.Result h = health.result();
         int total = h.totalMah();
         int actual = h.actualMah();
@@ -280,7 +421,7 @@ public class MainActivity extends Activity {
     }
 
     private void renderProgress(Reading r, HealthEstimator.Result h) {
-        boolean charging = PowerMath.isCharging(r.status) && !Double.isNaN(r.amp) && r.amp > 0.05;
+        boolean charging = ChargeStatePolicy.isCharging(r);
         int delta = health.progressLevelDelta(r.level);
 
         // 已经拿到容量口径：进度满、转绿，避免用户以为还在跑
@@ -307,16 +448,19 @@ public class MainActivity extends Activity {
         if (HealthEstimator.SRC_SOH.equals(h.source)) return "系统读数";
         if (HealthEstimator.SRC_FULL.equals(h.source)) return "系统容量";
         if (HealthEstimator.SRC_MEASURED.equals(h.source)) return "实测容量";
+        if (HealthEstimator.SRC_BLENDED.equals(h.source)) return "实测 + 模型校准";
         return "估算";
     }
 
     private void renderHealthNote(Reading r, HealthEstimator.Result h) {
-        boolean charging = PowerMath.isCharging(r.status) && !Double.isNaN(r.amp) && r.amp > 0.05;
+        boolean charging = ChargeStatePolicy.isCharging(r);
         String note;
         if (h.capacityBased && HealthEstimator.SRC_SOH.equals(h.source)) {
             note = "这个百分比直接读自系统电池接口，和系统设置里显示的电池健康度同源，没有做任何二次换算。";
         } else if (h.capacityBased && HealthEstimator.SRC_FULL.equals(h.source)) {
             note = "按「满充容量 ÷ 标称容量」计算，与系统的容量口径一致。插上充电器充一会儿，还能做一次独立实测来交叉核对。";
+        } else if (h.capacityBased && HealthEstimator.SRC_BLENDED.equals(h.source)) {
+            note = "这个数字把库仑积分实测和循环/温度模型按可信度加权：实测样本越多、越稳定，模型权重越低。两者是加权融合，不是把两笔损耗相加，避免重复计算老化。";
         } else if (h.capacityBased) {
             note = "这个数字来自实测：记录真正流入电池的电荷量。它通常比系统标称低 3%~8%，属于偏保守的下限值，不是电池虚标。";
         } else if (charging) {
@@ -361,7 +505,7 @@ public class MainActivity extends Activity {
     }
 
     private void renderDeviceInfo(Reading r) {
-        DeviceInfo d = SampleStore.DEVICE;
+        DeviceInfo d = repository.device();
         setIfChanged(tvITech, d == null ? "未提供" : d.technologyLabel());
         setIfChanged(tvIPower, plugLabel(r.plugged));
 
@@ -386,15 +530,15 @@ public class MainActivity extends Activity {
         setIfChanged(tvIMeasured, measuredText);
         setIfChanged(tvICharger, chargerText(d));
 
-        SampleRing sampleRing = SampleStore.RING;
+        SampleRing sampleRing = repository.ring();
         int n = sampleRing.size();
         setIfChanged(tvISamples, n > 1
                 ? n + " 点 · " + spanText((sampleRing.lastTs() - sampleRing.firstTs()) / 1000)
                 : n + " 点");
 
-        boolean sysfs = "sysfs".equals(SampleStore.SOURCE);
+        boolean sysfs = "sysfs".equals(repository.source());
         setIfChanged(tvISource, sysfs ? "系统电池接口" : "系统电池服务");
-        String path = SampleStore.SOURCE_PATH;
+        String path = repository.sourcePath();
         if (path == null || "-".equals(path)) {
             tvIPath.setVisibility(View.GONE);
             pathExpanded = false;
@@ -409,6 +553,12 @@ public class MainActivity extends Activity {
         StringBuilder sb = new StringBuilder();
         if (d.chargerMaxMv > 0) {
             sb.append(PowerMath.fmt(d.chargerMaxMv / 1000.0, 1)).append(" V");
+        } else if (!PowerMath.isInvalid(d.maxChargingUv) && d.maxChargingUv > 0) {
+            // 厂商扩展字段单位不统一：大于 100000 按 µV，否则按 mV
+            double v = d.maxChargingUv > 100_000
+                    ? d.maxChargingUv / 1_000_000.0
+                    : d.maxChargingUv / 1000.0;
+            sb.append(PowerMath.fmt(v, 1)).append(" V");
         }
         if (d.chargerMaxMa > 0) {
             if (sb.length() > 0) sb.append(" / ");
@@ -440,8 +590,8 @@ public class MainActivity extends Activity {
     /* ---------------- 渲染 ---------------- */
 
     private void render() {
-        Reading r = SampleStore.LATEST;
-        boolean recording = prefs.getBoolean(KEY_RECORDING, true);
+        Reading r = repository.latest();
+        boolean recording = repository.isRunning();
         btnToggle.setText(recording ? "停止记录" : "开始记录");
 
         tvDot.setTextColor(recording ? C_ENERGY : C_NEUTRAL);
@@ -451,13 +601,16 @@ public class MainActivity extends Activity {
 
         ring.setProgress(r.level < 0 ? -1f : r.level / 100f);
 
-        int kind = stateKind(r);
+        ChargeStatePolicy.Kind kind = stateKind(r);
         tvState.setText(stateLabel(kind));
         tvState.setTextColor(textColorFor(kind));
         ring.setAccentColor(accentFor(kind));
 
+        // 功率图的标题固定在 selectMetric 里，这里不再按状态改名，
+        // 否则插拔充电器的瞬间标题会在两个名字之间肉眼可见地跳。
+
         double w = r.powerW();
-        // 直接 U × I：充电为正（输入），放电为负（输出）
+        // 读数保留符号：充电为正、放电为负；只有图表才不画 0 以下的内容
         tvPower.setText(Double.isNaN(w) ? "--" : PowerMath.fmt(w, 2));
 
         renderEta(r, recording);
@@ -468,12 +621,12 @@ public class MainActivity extends Activity {
     }
 
     private void renderEta(Reading r, boolean recording) {
-        if (!recording || r.level < 0 || kindIsNotCharging(stateKind(r))) {
+        if (!recording || r.level < 0 || ChargeStatePolicy.isNotCharging(stateKind(r))) {
             tvEta.setText("");
             return;
         }
         long now = r.timeMs > 0 ? r.timeMs : System.currentTimeMillis();
-        long[] first = SampleStore.RING.oldestLevelSince(now - 5 * 60_000L);
+        long[] first = repository.ring().oldestLevelSince(now - 5 * 60_000L);
         if (first == null) {
             tvEta.setText("");
             return;
@@ -527,17 +680,24 @@ public class MainActivity extends Activity {
             tvAmpState.setTextColor(C_MUTED);
             return;
         }
+        // 电流读数同样保留符号，方向看右侧的「放电 / 充电中」
         tvAmp.setText(PowerMath.fmt(r.amp, 2));
         if (r.amp < 0) {
             tvAmpState.setText("放电");
             tvAmpState.setTextColor(C_TEMP_TEXT);
-        } else if (power >= 18) {
+        } else if (r.status == PowerMath.STATUS_FULL) {
+            tvAmpState.setText("已充满");
+            tvAmpState.setTextColor(C_INFO_TEXT);
+        } else if (r.amp == 0 && r.plugged == 0) {
+            tvAmpState.setText("未充电");
+            tvAmpState.setTextColor(C_MUTED);
+        } else if (power >= ChargeStatePolicy.W_SUPER) {
             tvAmpState.setText("超快充");
             tvAmpState.setTextColor(C_ENERGY_TEXT);
-        } else if (power >= 7.5) {
+        } else if (power >= ChargeStatePolicy.W_FAST) {
             tvAmpState.setText("快充中");
             tvAmpState.setTextColor(C_ENERGY_TEXT);
-        } else if (power >= 2) {
+        } else if (power >= ChargeStatePolicy.W_NORMAL) {
             tvAmpState.setText("充电中");
             tvAmpState.setTextColor(C_ENERGY_TEXT);
         } else {
@@ -548,79 +708,57 @@ public class MainActivity extends Activity {
 
     /* ---------------- 语义映射 ---------------- */
 
-    private static final int KIND_SUPER = 0;
-    private static final int KIND_FAST = 1;
-    private static final int KIND_NORMAL = 2;
-    private static final int KIND_FULL = 3;
-    private static final int KIND_DISCHARGE = 4;
-    private static final int KIND_NO_DATA = 5;
-    private static final int KIND_TRICKLE = 6;
-    private static final int KIND_IDLE = 7;
-
-    private static int stateKind(Reading r) {
-        double w = r.powerW();
-        if (r.status == PowerMath.STATUS_FULL) return KIND_FULL;
-        if (!Double.isNaN(r.amp) && r.amp < 0) return KIND_DISCHARGE;
-        if (r.status == PowerMath.STATUS_DISCHARGING) return KIND_DISCHARGE;
-        if (Double.isNaN(w)) return KIND_NO_DATA;
-        if (w >= 18) return KIND_SUPER;
-        if (w >= 7.5) return KIND_FAST;
-        if (w >= 2) return KIND_NORMAL;
-        if (r.plugged != 0) return KIND_TRICKLE;
-        return KIND_IDLE;
+    private static ChargeStatePolicy.Kind stateKind(Reading r) {
+        return ChargeStatePolicy.kind(r);
     }
 
-    private static boolean kindIsNotCharging(int kind) {
-        return kind == KIND_DISCHARGE || kind == KIND_NO_DATA || kind == KIND_IDLE;
-    }
-
-    private static String stateLabel(int kind) {
+    private static String stateLabel(ChargeStatePolicy.Kind kind) {
         switch (kind) {
-            case KIND_SUPER:
+            case SUPER:
                 return "超级快充";
-            case KIND_FAST:
+            case FAST:
                 return "正在快充";
-            case KIND_NORMAL:
+            case NORMAL:
                 return "正在充电";
-            case KIND_FULL:
+            case FULL:
                 return "已充满";
-            case KIND_DISCHARGE:
+            case DISCHARGE:
                 return "正在放电";
-            case KIND_NO_DATA:
+            case NO_DATA:
                 return "无法读取电流";
-            case KIND_TRICKLE:
+            case TRICKLE:
                 return "涓流充电";
             default:
                 return "未在充电";
         }
     }
 
-    private static int textColorFor(int kind) {
+    private static int textColorFor(ChargeStatePolicy.Kind kind) {
         switch (kind) {
-            case KIND_SUPER:
-            case KIND_FAST:
-            case KIND_NORMAL:
-            case KIND_TRICKLE:
+            case SUPER:
+            case FAST:
+            case NORMAL:
+            case TRICKLE:
                 return C_ENERGY_TEXT;
-            case KIND_FULL:
+            case FULL:
                 return C_INFO_TEXT;
-            case KIND_DISCHARGE:
+            case DISCHARGE:
                 return C_TEMP_TEXT;
             default:
                 return C_MUTED;
         }
     }
 
-    private static int accentFor(int kind) {
+    private static int accentFor(ChargeStatePolicy.Kind kind) {
         switch (kind) {
-            case KIND_SUPER:
-            case KIND_FAST:
-            case KIND_NORMAL:
-            case KIND_TRICKLE:
+            case SUPER:
+            case FAST:
+            case NORMAL:
+            case TRICKLE:
                 return C_ENERGY;
-            case KIND_FULL:
+            case FULL:
                 return C_INFO;
-            case KIND_DISCHARGE:
+            case DISCHARGE:
                 return C_TEMP;
             default:
                 return C_NEUTRAL;
@@ -641,14 +779,30 @@ public class MainActivity extends Activity {
         return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
+    private void confirmRestartRecording() {
+        new AlertDialog.Builder(this)
+                .setTitle("重新记录")
+                .setMessage("会清空当前图表里的采样数据，并立即开始新的记录。确定继续吗？")
+                .setNegativeButton("取消", null)
+                .setPositiveButton("重新记录", (d, which) -> restartRecording())
+                .show();
+    }
+
+    private void restartRecording() {
+        repository.ring().clear();
+        prefs.edit().putBoolean(KEY_RECORDING, true).apply();
+        ChargeService.start(this);
+        render();
+        Toast.makeText(this, "已重新开始记录", Toast.LENGTH_SHORT).show();
+    }
+
     private void toggleRecording() {
-        boolean recording = prefs.getBoolean(KEY_RECORDING, true);
+        boolean recording = repository.isRunning();
+        prefs.edit().putBoolean(KEY_RECORDING, !recording).apply();
         if (recording) {
-            prefs.edit().putBoolean(KEY_RECORDING, false).apply();
             ChargeService.stop(this);
             Toast.makeText(this, "已停止记录", Toast.LENGTH_SHORT).show();
         } else {
-            prefs.edit().putBoolean(KEY_RECORDING, true).apply();
             ChargeService.start(this);
         }
         render();
@@ -657,24 +811,14 @@ public class MainActivity extends Activity {
     /* ---------------- 导出 ---------------- */
 
     private void doExport() {
-        SampleRing sampleRing = SampleStore.RING;
-        if (sampleRing.isEmpty()) {
+        if (repository.ring().isEmpty()) {
             Toast.makeText(this, "还没有采样数据", Toast.LENGTH_SHORT).show();
             return;
         }
-        String csv = CsvFormat.build(sampleRing.snapshot());
-
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            try {
-                String path = CsvExporter.exportToDownloads(this, csv);
-                Toast.makeText(this, "已导出到 " + path, Toast.LENGTH_LONG).show();
-            } catch (Exception e) {
-                Toast.makeText(this, "导出失败：" + e.getMessage(), Toast.LENGTH_LONG).show();
-            }
+            container.exporter().exportToDownloads(this, exportCallback());
             return;
         }
-
-        pendingCsv = csv;
         Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
         i.addCategory(Intent.CATEGORY_OPENABLE);
         i.setType(CsvExporter.MIME);
@@ -682,20 +826,26 @@ public class MainActivity extends Activity {
         startActivityForResult(i, REQ_EXPORT);
     }
 
+    private CsvExportCoordinator.Callback exportCallback() {
+        return new CsvExportCoordinator.Callback() {
+            @Override
+            public void onSuccess(String message) {
+                Toast.makeText(MainActivity.this, message, Toast.LENGTH_LONG).show();
+            }
+
+            @Override
+            public void onError(Exception e) {
+                Toast.makeText(MainActivity.this, "导出失败：" + e.getMessage(), Toast.LENGTH_LONG).show();
+            }
+        };
+    }
+
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode == REQ_EXPORT && resultCode == RESULT_OK && data != null && pendingCsv != null) {
+        if (requestCode == REQ_EXPORT && resultCode == RESULT_OK && data != null) {
             Uri uri = data.getData();
-            try {
-                if (uri != null) {
-                    CsvExporter.write(this, uri, pendingCsv);
-                    Toast.makeText(this, "已导出", Toast.LENGTH_SHORT).show();
-                }
-            } catch (Exception e) {
-                Toast.makeText(this, "导出失败：" + e.getMessage(), Toast.LENGTH_LONG).show();
-            }
-            pendingCsv = null;
+            if (uri != null) container.exporter().exportToUri(this, uri, exportCallback());
         }
     }
 

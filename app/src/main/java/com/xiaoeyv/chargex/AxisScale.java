@@ -25,6 +25,16 @@ public final class AxisScale {
      * @return {下限, 上限, 步长}
      */
     public static float[] compute(float dataMin, float dataMax, float minSpan, int ticks) {
+        return compute(dataMin, dataMax, minSpan, ticks, false);
+    }
+
+    /**
+     * @param zeroBased true 表示 0 是有意义的边界（功率/电流）：
+     *                  数据很平时，全正只向上扩展、全负只向下扩展，
+     *                  避免为了对称而把 0 另一侧也画进来。
+     */
+    public static float[] compute(float dataMin, float dataMax, float minSpan, int ticks,
+                                  boolean zeroBased) {
         float min = dataMin;
         float max = dataMax;
         if (max < min) {
@@ -39,23 +49,29 @@ public final class AxisScale {
 
         float span = max - min;
         if (span < minSpan) {
-            float mid = (min + max) / 2f;
-            min = mid - minSpan / 2f;
-            max = mid + minSpan / 2f;
+            if (zeroBased && min >= 0f) {
+                // 全正数据只向上扩，不从 0 下面借空间
+                max = min + minSpan;
+            } else if (zeroBased && max <= 0f) {
+                // 全负数据只向下扩
+                min = max - minSpan;
+            } else {
+                // 电压/温度这类没有自然零点的指标，仍以数据中点展开
+                float mid = (min + max) / 2f;
+                min = mid - minSpan / 2f;
+                max = mid + minSpan / 2f;
+            }
             span = max - min;
         }
 
-        // 上下留白，曲线不会贴边
-        float pad = span * 0.10f;
-        min -= pad;
-        max += pad;
-
-        float step = niceCeil((max - min) / Math.max(1, ticks));
+        // 不再做 10% 对称留白：上下界由 floor/ceil 自然吸附，
+        // 单侧极值不会把另一侧撑出一大块空白。
+        float step = chooseStep(span, ticks);
         float low = (float) (Math.floor(min / step) * step);
         float high = (float) (Math.ceil(max / step) * step);
         if (high - low < step) high = low + step;
 
-        // 吸附后可能格数过多（例如步长 0.5 而跨度 4），逐步放大步长
+        // 极端情况下仍保证刻度不过密
         int guard = 0;
         while (Math.round((high - low) / step) > MAX_TICKS && guard++ < 8) {
             step = niceCeil(step * 1.5f);
@@ -64,6 +80,36 @@ public final class AxisScale {
         }
 
         return new float[]{round(low), round(high), round(step)};
+    }
+
+    /**
+     * 在 1/2/2.5/5/10 × 10ⁿ 里选一个步长，让格数尽量接近期望值。
+     *
+     * 旧实现直接 niceCeil(span/ticks)，跨度 100 时会选 50，只画出 3 条线，
+     * 上方留出 50 的空档；这里改成在候选步长里选格数最接近 ticks 的。
+     */
+    private static float chooseStep(float span, int ticks) {
+        if (span <= 0f || Float.isNaN(span)) return 1f;
+        int target = Math.max(1, ticks);
+        float ideal = span / target;
+        float base = (float) Math.pow(10, Math.floor(Math.log10(ideal)));
+        float[] factors = {1f, 2f, 2.5f, 5f, 10f};
+        float best = 0f;
+        float bestScore = Float.MAX_VALUE;
+        for (float f : factors) {
+            float candidate = f * base;
+            if (candidate <= 0f) continue;
+            int intervals = (int) Math.ceil(span / candidate);
+            if (intervals > MAX_TICKS) continue;
+            float score = Math.abs(intervals - target);
+            // 分数相同选更小的步长，宁可多一条线，也不要上方空一大块
+            if (score < bestScore - 1e-6f
+                    || (Math.abs(score - bestScore) <= 1e-6f && candidate < best)) {
+                best = candidate;
+                bestScore = score;
+            }
+        }
+        return best > 0f ? best : niceCeil(ideal);
     }
 
     /** 向上取整到 1/2/2.5/5/10 × 10ⁿ */

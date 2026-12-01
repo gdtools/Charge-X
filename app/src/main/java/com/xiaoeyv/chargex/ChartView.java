@@ -27,16 +27,20 @@ import java.util.Locale;
  * 顶部浮出该点的时刻与数值；松手立刻消失，不留残影。
  * 纵向滑动则判定为"用户想滚页面"，主动让行，不抢 ScrollView 的手势。
  *
- * 零依赖、Path 复用、每帧无对象分配。
+ * 零依赖、Path/Paint 复用，绘制路径尽量少分配对象。
  */
 public class ChartView extends View {
 
+    /** 充电速度：只画 U × I > 0 的时段，其余断线 */
     public static final int METRIC_POWER = 0;
     public static final int METRIC_VOLT = 1;
     public static final int METRIC_AMP = 2;
     public static final int METRIC_TEMP = 3;
+    /** 带符号的功率计算值：U × I，充电为正、放电为负 */
+    public static final int METRIC_WATT = 4;
 
-    private static final int MAX_POINTS = 300;
+    /** 拉长时间窗时按等间隔抽稀，最多画 600 点，避免 1 小时窗口卡顿 */
+    private static final int MAX_POINTS = 600;
     private static final int MAX_Y_LABELS = 8;
 
     private final long[] ts = new long[MAX_POINTS];
@@ -44,10 +48,12 @@ public class ChartView extends View {
     private final float[] aBuf = new float[MAX_POINTS];
     private final float[] tBuf = new float[MAX_POINTS];
     private final float[] work = new float[MAX_POINTS];
-    private final byte[] chBuf = new byte[MAX_POINTS];
 
+    private SampleRing ring;
     private int metric = METRIC_POWER;
     private int accent = 0xFF0E9F6E;
+    /** 当前时间窗口，单位分钟；5 分钟是默认值，可在界面上调整 */
+    private int windowMinutes = 5;
 
     private final Paint gridPaint = new Paint();
     private final Paint zeroPaint = new Paint();
@@ -106,6 +112,12 @@ public class ChartView extends View {
         init();
     }
 
+    /** 由宿主页面注入仓库中的环形缓冲；未绑定时显示空态。 */
+    public void setRing(SampleRing ring) {
+        this.ring = ring;
+        invalidate();
+    }
+
     private float dp(float v) {
         return v * getResources().getDisplayMetrics().density;
     }
@@ -154,6 +166,7 @@ public class ChartView extends View {
 
         touchSlop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
         gutterPx = dp(30f);
+        setContentDescription("电压、电流、温度与功率曲线，按住可查看具体读数");
         applyAccent();
     }
 
@@ -168,6 +181,7 @@ public class ChartView extends View {
         metric = m;
         switch (m) {
             case METRIC_VOLT:
+            case METRIC_WATT:
                 accent = 0xFF2F6FED;
                 break;
             case METRIC_AMP:
@@ -187,6 +201,21 @@ public class ChartView extends View {
 
     public int getMetric() {
         return metric;
+    }
+
+    /** 设置图表时间窗（分钟），范围 1~240；切换后清掉刻度和游标缓存 */
+    public void setWindowMinutes(int minutes) {
+        int v = Math.max(1, Math.min(240, minutes));
+        if (v == windowMinutes) return;
+        windowMinutes = v;
+        cachedLow = Float.NaN;
+        xStamp = 0L;
+        cursor = -1;
+        invalidate();
+    }
+
+    public int getWindowMinutes() {
+        return windowMinutes;
     }
 
     /** 该指标的显示单位，供标题区展示 */
@@ -250,6 +279,10 @@ public class ChartView extends View {
             }
 
             case MotionEvent.ACTION_UP:
+                clearCursor();
+                performClick(); // 让 TalkBack 把图表识别为可点击控件
+                return true;
+
             case MotionEvent.ACTION_CANCEL:
                 clearCursor();
                 return true;
@@ -302,7 +335,14 @@ public class ChartView extends View {
         plotTop = top;
         plotBottom = bottom;
 
-        int n = SampleStore.RING.copyRecent(ts, vBuf, aBuf, tBuf, chBuf);
+        if (ring == null) {
+            c.drawText("还没有开始记录", w / 2f, (top + bottom) / 2f, hintPaint);
+            return;
+        }
+        long endTs = ring.lastTs();
+        if (endTs <= 0L) endTs = System.currentTimeMillis();
+        long cutoff = endTs - windowMinutes * 60_000L;
+        int n = ring.copyWindow(cutoff, ts, vBuf, aBuf, tBuf);
         lastN = n;
         if (n < 2) {
             c.drawText("还没有开始记录", w / 2f, (top + bottom) / 2f, hintPaint);
@@ -318,13 +358,21 @@ public class ChartView extends View {
                     d = vBuf[i];
                     break;
                 case METRIC_AMP:
+                    // 电流保留符号：放电时段画到 0 线以下，方向一眼可见
                     d = aBuf[i];
                     break;
                 case METRIC_TEMP:
                     d = tBuf[i];
                     break;
+                case METRIC_WATT:
+                    // 带符号的功率计算值：U × I，充电正、放电负
+                    d = vBuf[i] * aBuf[i];
+                    break;
                 default:
-                    d = vBuf[i] * aBuf[i]; // 功率 = U × I，带符号
+                    // 充电速度：只画充电那一段（U × I > 0）。
+                    // 未充电的时段给 NaN → 曲线断开留空，既不画负值，
+                    // 也不会画成一条贴底的假 0 线。
+                    d = PowerMath.chargeSpeedW(vBuf[i], aBuf[i]);
                     break;
             }
             work[i] = d;
@@ -333,14 +381,19 @@ public class ChartView extends View {
             if (d > max) max = d;
         }
         if (min > max) {
-            c.drawText("暂无有效读数", w / 2f, (top + bottom) / 2f, hintPaint);
+            // 充电速度图里没有可画的点，说明这段窗口内没在充电，直接说清楚
+            String empty = metric == METRIC_POWER ? "这段时间没有在充电" : "暂无有效读数";
+            c.drawText(empty, w / 2f, (top + bottom) / 2f, hintPaint);
             return;
         }
 
-        float[] scale = AxisScale.compute(min, max, minSpan(), 3);
+        boolean zeroBased = metric == METRIC_POWER || metric == METRIC_AMP || metric == METRIC_WATT;
+        float[] scale = AxisScale.compute(min, max, minSpan(), 3, zeroBased);
         float low = scale[0];
         float high = scale[1];
         float step = scale[2];
+        // 充电速度图不画 0 以下的内容（电流图保留符号，负半轴是有意义的）
+        if (metric == METRIC_POWER && low < 0f) low = 0f;
         float span = high - low;
         if (span <= 0f) span = 1f;
         lowBound = low;
@@ -361,10 +414,19 @@ public class ChartView extends View {
             }
         }
 
-        float zeroY = bottom - plotH * (0f - low) / span;
-        float baseline = Math.max(top, Math.min(bottom, zeroY));
-        boolean hasZero = low < 0f && high > 0f;
-        if (!hasZero) baseline = bottom;
+        // 填充方向由数据本身的正负决定，而不是「0 线是否落在量程内」：
+        //   全正 → 从轴底往上长；
+        //   全负 → 从轴顶往下长（此时 0 在顶上，不会铺满整个纵向）；
+        //   跨零 → 贴 0 线，上下各填一半。
+        float baseline;
+        if (min >= 0f) {
+            baseline = bottom;
+        } else if (max <= 0f) {
+            baseline = top;
+        } else {
+            float zeroY = bottom - plotH * (0f - low) / span;
+            baseline = Math.max(top, Math.min(bottom, zeroY));
+        }
 
         fillPath.reset();
         linePath.reset();

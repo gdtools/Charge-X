@@ -48,7 +48,7 @@ public final class PowerProfileSource {
             if (mah > 0.5 && mah < 60) mah *= 1000;
             if (mah < 200 || mah > 30_000) return -1; // 明显不是手机电池，别信
             return (int) Math.round(mah);
-        } catch (Throwable ignored) {
+        } catch (ReflectiveOperationException | SecurityException | LinkageError ignored) {
             // 隐藏 API 在部分 ROM 上不存在或被限制，安静降级
             return -1;
         }

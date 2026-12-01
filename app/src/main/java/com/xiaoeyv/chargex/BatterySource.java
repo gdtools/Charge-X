@@ -9,10 +9,11 @@ import android.os.BatteryManager;
 public final class BatterySource {
 
     private final BatteryManager bm;
-    private Intent last;
-    private boolean maxChargingProbed;
-    private int maxChargingUa = Integer.MIN_VALUE;
-    private int maxChargingUv = Integer.MIN_VALUE;
+    /** 广播接收器在主线程写，采样线程读，必须保证可见性 */
+    private volatile Intent last;
+    private volatile boolean maxChargingProbed;
+    private volatile int maxChargingUa = Integer.MIN_VALUE;
+    private volatile int maxChargingUv = Integer.MIN_VALUE;
 
     public BatterySource(Context ctx) {
         this.bm = (BatteryManager) ctx.getApplicationContext().getSystemService(Context.BATTERY_SERVICE);
@@ -31,7 +32,10 @@ public final class BatterySource {
 
     /** 由 Service 里的接收器实时喂入 */
     public void set(Intent i) {
-        if (i != null) last = i;
+        if (i != null) {
+            last = i;
+            maxChargingProbed = false; // 新 Intent 可能才带上厂商扩展字段
+        }
     }
 
     public int status() {
@@ -91,12 +95,11 @@ public final class BatterySource {
 
     /** 厂商声明的最大充电电流 µA（极少机型有效，key 未公开，故用字面量） */
     public int maxChargingUa() {
-        if (!maxChargingProbed) {
+        Intent intent = last;
+        if (!maxChargingProbed && intent != null) {
             maxChargingProbed = true;
-            if (last != null) {
-                maxChargingUa = last.getIntExtra(EXTRA_MAX_CHARGING_CURRENT, Integer.MIN_VALUE);
-                maxChargingUv = last.getIntExtra(EXTRA_MAX_CHARGING_VOLTAGE, Integer.MIN_VALUE);
-            }
+            maxChargingUa = intent.getIntExtra(EXTRA_MAX_CHARGING_CURRENT, Integer.MIN_VALUE);
+            maxChargingUv = intent.getIntExtra(EXTRA_MAX_CHARGING_VOLTAGE, Integer.MIN_VALUE);
         }
         return maxChargingUa;
     }

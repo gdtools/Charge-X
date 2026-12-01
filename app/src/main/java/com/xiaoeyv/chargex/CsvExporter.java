@@ -9,6 +9,8 @@ import android.provider.MediaStore;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 
 /** CSV 落盘。API 29+ 直接写 Downloads（免任何权限），低版本由调用方走 SAF 提供 Uri。 */
@@ -25,6 +27,31 @@ public final class CsvExporter {
     }
 
     /** API 29+：写入 下载/Charge-X/xxx.csv，返回可展示的路径 */
+    public static String exportToDownloads(Context ctx, SampleRing.Snapshot snapshot) throws IOException {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            throw new IOException("系统版本过低，请使用手动选择路径导出");
+        }
+        String name = newFileName();
+        ContentValues cv = new ContentValues();
+        cv.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+        cv.put(MediaStore.MediaColumns.MIME_TYPE, MIME);
+        cv.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/" + SUB_DIR);
+        Uri uri = ctx.getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+        if (uri == null) throw new IOException("无法在下载目录创建文件");
+        try {
+            write(ctx, uri, snapshot);
+        } catch (IOException e) {
+            // 写失败时删掉已插入的空文件，避免 Downloads 里留半截 CSV
+            try {
+                ctx.getContentResolver().delete(uri, null, null);
+            } catch (Exception ignored) {
+            }
+            throw e;
+        }
+        return Environment.DIRECTORY_DOWNLOADS + "/" + SUB_DIR + "/" + name;
+    }
+
+    /** 兼容旧调用：已有完整 CSV 字符串时直接写出。 */
     public static String exportToDownloads(Context ctx, String csv) throws IOException {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             throw new IOException("系统版本过低，请使用手动选择路径导出");
@@ -36,8 +63,26 @@ public final class CsvExporter {
         cv.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/" + SUB_DIR);
         Uri uri = ctx.getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
         if (uri == null) throw new IOException("无法在下载目录创建文件");
-        write(ctx, uri, csv);
+        try {
+            write(ctx, uri, csv);
+        } catch (IOException e) {
+            try {
+                ctx.getContentResolver().delete(uri, null, null);
+            } catch (Exception ignored) {
+            }
+            throw e;
+        }
         return Environment.DIRECTORY_DOWNLOADS + "/" + SUB_DIR + "/" + name;
+    }
+
+    /** 流式写出快照，避免先把整份 CSV 拼成字符串。 */
+    public static void write(Context ctx, Uri uri, SampleRing.Snapshot snapshot) throws IOException {
+        try (OutputStream os = ctx.getContentResolver().openOutputStream(uri, "wt")) {
+            if (os == null) throw new IOException("打开目标文件失败");
+            Writer w = new OutputStreamWriter(os, StandardCharsets.UTF_8);
+            CsvFormat.write(w, snapshot);
+            w.flush();
+        }
     }
 
     public static void write(Context ctx, Uri uri, String csv) throws IOException {

@@ -7,14 +7,10 @@ import android.content.SharedPreferences;
  * 电池健康的运行时 + 持久化层。
  *
  * 只有一个模式：自动。用户不用按任何按钮 —— 充电时后台就在累计电荷，
- * 充够约 10% 就产出一次容量估计，多次估计取均值收敛。
- * 这么做是因为"手动开始测量"对普通人来说是个无法理解的开关：
- * 不知道什么时候该点、点了要不要守着、忘了点会不会没数据。
+ * 充够约 20 个百分点就产出一次容量估计，多次估计取均值收敛。
  *
- * 结果、未完成的测量现场全部写进 SharedPreferences，
- * 重启 App、重启手机都不丢。
- *
- * 单实例：通过 {@link #get(Context)} 获取，服务与界面共用同一份内存状态。
+ * 结果与测量现场全部写进 SharedPreferences，实例由应用容器创建，
+ * 服务与界面通过同一容器共享，不再使用静态单例。
  */
 public final class HealthTracker {
 
@@ -25,10 +21,11 @@ public final class HealthTracker {
      * 测量口径版本。每次改算法就 +1。
      *
      * v2：窗口从 10% 提到 20%、锚点限制在 25%~90%、离群值剔除、按真实间隔积分。
-     * v1 存下来的实测容量普遍偏低 30% 以上（电量计跳变 + 简单平均），
-     * 留着只会让用户继续看到错的健康度，所以升级时直接清掉重测。
+     * v3：持久化 source / sohPct，清掉没有来源字段的旧结论。
+     * v4：实测容量与循环/温度模型融合，新增 modelMah / blendedMah / confidence。
+     * v5：保存完整样本序列与权重；拔线不再推进会话时钟；结果和会话一次写入。
      */
-    private static final int SCHEMA = 2;
+    private static final int SCHEMA = 5;
 
     private static final String K_SCORE = "score";
     private static final String K_CAP_PCT = "cap_pct";
@@ -39,15 +36,19 @@ public final class HealthTracker {
     private static final String K_STATUS = "status_code";
     private static final String K_CAP_BASED = "cap_based";
     private static final String K_MEASURED_BASED = "measured_based";
+    private static final String K_SOURCE = "source";
+    private static final String K_SOH_PCT = "soh_pct";
+    private static final String K_MODEL_MAH = "model_mah";
+    private static final String K_BLENDED_MAH = "blended_mah";
+    private static final String K_CONFIDENCE = "confidence";
     private static final String K_UPDATED_TS = "updated_ts";
     private static final String K_PEAK_TEMP = "peak_temp";
     // 未完成测量段的现场
     private static final String K_SESS_ANCHOR = "sess_anchor";
     private static final String K_SESS_ADDED = "sess_added";
     private static final String K_SESS_LAST_TS = "sess_last_ts";
-    private static final String K_SESS_COUNT = "sess_count";
-    private static final String K_SESS_SUM = "sess_sum";
-    private static final String K_SESS_LAST_MAH = "sess_last_mah";
+    private static final String K_SESS_VALUES = "sess_values";
+    private static final String K_SESS_WEIGHTS = "sess_weights";
 
     private static final long SAVE_PROGRESS_INTERVAL_MS = 20_000L;
 
@@ -67,19 +68,9 @@ public final class HealthTracker {
     private HealthEstimator.Result result = new HealthEstimator.Result();
     private long lastProgressSave;
 
-    private HealthTracker(Context ctx) {
+    public HealthTracker(Context ctx) {
         prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         load();
-    }
-
-    /** 单实例入口：服务与界面各自取都能拿到同一份 */
-    public static synchronized HealthTracker get(Context ctx) {
-        HealthTracker t = SampleStore.HEALTH;
-        if (t == null) {
-            t = new HealthTracker(ctx.getApplicationContext());
-            SampleStore.HEALTH = t;
-        }
-        return t;
     }
 
     /* ---------------- 持久化 ---------------- */
@@ -90,8 +81,12 @@ public final class HealthTracker {
             prefs.edit()
                     .remove(K_SCORE).remove(K_CAP_PCT).remove(K_MEASURED_MAH)
                     .remove(K_CAP_BASED).remove(K_MEASURED_BASED)
+                    .remove(K_SOURCE).remove(K_SOH_PCT)
+                    .remove(K_MODEL_MAH).remove(K_BLENDED_MAH).remove(K_CONFIDENCE)
+                    .remove(K_UPDATED_TS).remove(K_PEAK_TEMP)
                     .remove(K_SESS_ANCHOR).remove(K_SESS_ADDED).remove(K_SESS_LAST_TS)
-                    .remove(K_SESS_COUNT).remove(K_SESS_SUM).remove(K_SESS_LAST_MAH)
+                    .remove(K_SESS_VALUES).remove(K_SESS_WEIGHTS)
+                    .remove("sess_count").remove("sess_sum").remove("sess_last_mah")
                     .putInt(K_SCHEMA, SCHEMA)
                     .apply();
         }
@@ -103,63 +98,131 @@ public final class HealthTracker {
         r.score = prefs.getInt(K_SCORE, -1);
         r.capacityPct = prefs.getInt(K_CAP_PCT, -1);
         r.measuredMah = prefs.getInt(K_MEASURED_MAH, -1);
+        r.modelMah = prefs.getInt(K_MODEL_MAH, -1);
+        r.blendedMah = prefs.getInt(K_BLENDED_MAH, -1);
+        r.confidence = prefs.getFloat(K_CONFIDENCE, 0f);
         r.fullMah = prefs.getInt(K_FULL_MAH, -1);
         r.designMah = prefs.getInt(K_DESIGN_MAH, -1);
         r.cycles = prefs.getInt(K_CYCLES, -1);
         r.statusCode = prefs.getInt(K_STATUS, -1);
         r.capacityBased = prefs.getBoolean(K_CAP_BASED, false);
         r.measuredBased = prefs.getBoolean(K_MEASURED_BASED, false);
+        r.sohPct = prefs.getInt(K_SOH_PCT, -1);
+        String savedSource = prefs.getString(K_SOURCE, null);
+        if (savedSource != null) {
+            r.source = savedSource;
+        } else if (r.capacityBased) {
+            // 兼容旧数据：没有 source 时按已有布尔值推断，避免直接退化成“分”。
+            r.source = r.measuredBased
+                    ? HealthEstimator.SRC_MEASURED
+                    : HealthEstimator.SRC_FULL;
+        } else {
+            r.source = HealthEstimator.SRC_SCORE;
+        }
         result = r;
 
-        session.restore(prefs.getInt(K_SESS_ANCHOR, -1), prefs.getFloat(K_SESS_ADDED, 0f),
-                prefs.getLong(K_SESS_LAST_TS, 0L), prefs.getInt(K_SESS_COUNT, 0),
-                prefs.getFloat(K_SESS_SUM, 0f), prefs.getInt(K_SESS_LAST_MAH, -1));
+        session.restoreWithSamples(
+                prefs.getInt(K_SESS_ANCHOR, -1),
+                prefs.getFloat(K_SESS_ADDED, 0f),
+                prefs.getLong(K_SESS_LAST_TS, 0L),
+                parseIntArray(prefs.getString(K_SESS_VALUES, "")),
+                parseDoubleArray(prefs.getString(K_SESS_WEIGHTS, "")),
+                prefs.getInt("sess_last_mah", -1));
     }
 
-    private void persist() {
-        prefs.edit()
-                .putInt(K_SCHEMA, SCHEMA)
+    /** 结果与会话写进同一个 Editor，避免两次 apply 之间崩溃导致状态错配。 */
+    private synchronized void persist() {
+        SharedPreferences.Editor e = prefs.edit();
+        e.putInt(K_SCHEMA, SCHEMA)
                 .putInt(K_SCORE, result.score)
                 .putInt(K_CAP_PCT, result.capacityPct)
                 .putInt(K_MEASURED_MAH, result.measuredMah)
+                .putInt(K_MODEL_MAH, result.modelMah)
+                .putInt(K_BLENDED_MAH, result.blendedMah)
+                .putFloat(K_CONFIDENCE, result.confidence)
                 .putInt(K_FULL_MAH, result.fullMah)
                 .putInt(K_DESIGN_MAH, result.designMah)
                 .putInt(K_CYCLES, result.cycles)
                 .putInt(K_STATUS, result.statusCode)
                 .putBoolean(K_CAP_BASED, result.capacityBased)
                 .putBoolean(K_MEASURED_BASED, result.measuredBased)
+                .putString(K_SOURCE, result.source)
+                .putInt(K_SOH_PCT, result.sohPct)
                 .putLong(K_UPDATED_TS, updatedTs)
                 .putFloat(K_PEAK_TEMP, peakTemp)
-                .apply();
-        saveSession();
-    }
-
-    private void saveSession() {
-        prefs.edit()
                 .putInt(K_SESS_ANCHOR, session.anchorLevel())
                 .putFloat(K_SESS_ADDED, (float) session.addedMah())
                 .putLong(K_SESS_LAST_TS, session.lastTs())
-                .putInt(K_SESS_COUNT, session.estimateCount())
-                .putFloat(K_SESS_SUM, (float) session.estimateSum())
-                .putInt(K_SESS_LAST_MAH, session.estimateCount() == 0 ? -1 : session.averageMah())
-                .apply();
+                .putString(K_SESS_VALUES, joinInts(session.historyValues()))
+                .putString(K_SESS_WEIGHTS, joinDoubles(session.historyWeights()))
+                .putInt("sess_last_mah", session.estimateCount() == 0 ? -1 : session.averageMah());
+        e.apply();
     }
 
     /** 测量现场每 20 秒落一次盘，避免每秒写盘 */
     private void saveProgressIfDue(long now) {
         if (now - lastProgressSave < SAVE_PROGRESS_INTERVAL_MS) return;
         lastProgressSave = now;
-        saveSession();
+        persist();
+    }
+
+    private static String joinInts(int[] values) {
+        if (values == null || values.length == 0) return "";
+        StringBuilder sb = new StringBuilder(values.length * 6);
+        for (int i = 0; i < values.length; i++) {
+            if (i > 0) sb.append(',');
+            sb.append(values[i]);
+        }
+        return sb.toString();
+    }
+
+    private static String joinDoubles(double[] values) {
+        if (values == null || values.length == 0) return "";
+        StringBuilder sb = new StringBuilder(values.length * 6);
+        for (int i = 0; i < values.length; i++) {
+            if (i > 0) sb.append(',');
+            sb.append(String.valueOf(values[i]));
+        }
+        return sb.toString();
+    }
+
+    private static int[] parseIntArray(String raw) {
+        if (raw == null || raw.isEmpty()) return null;
+        String[] parts = raw.split(",");
+        int[] out = new int[parts.length];
+        for (int i = 0; i < parts.length; i++) {
+            try {
+                out[i] = Integer.parseInt(parts[i].trim());
+            } catch (NumberFormatException e) {
+                return null;
+            }
+        }
+        return out;
+    }
+
+    private static double[] parseDoubleArray(String raw) {
+        if (raw == null || raw.isEmpty()) return null;
+        String[] parts = raw.split(",");
+        double[] out = new double[parts.length];
+        for (int i = 0; i < parts.length; i++) {
+            try {
+                out[i] = Double.parseDouble(parts[i].trim());
+            } catch (NumberFormatException e) {
+                return null;
+            }
+        }
+        return out;
     }
 
     /* ---------------- 采样输入 ---------------- */
 
     /** sysfs / 官方 API / PowerProfile 提供的静态设备信息，拿到就立刻重算一次 */
-    public void setDeviceInfo(int designMah, int fullMah, int cycles, int statusCode) {
+    public synchronized void setDeviceInfo(int designMah, int fullMah, int cycles, int statusCode) {
         setDeviceInfo(designMah, fullMah, cycles, statusCode, -1);
     }
 
-    public void setDeviceInfo(int designMah, int fullMah, int cycles, int statusCode, int sohPct) {
+    public synchronized void setDeviceInfo(int designMah, int fullMah, int cycles,
+                                           int statusCode, int sohPct) {
         boolean changed = this.designMah != designMah || this.fullMah != fullMah
                 || this.cycles != cycles || this.sohPct != sohPct;
         this.designMah = designMah;
@@ -176,8 +239,14 @@ public final class HealthTracker {
         }
     }
 
+    /** 兼容旧调用：没有单调时钟时由会话退化为墙上时钟积分。 */
     public void onSample(long ts, double ampA, int level, boolean charging,
                          int healthStatusCode, double tempC) {
+        onSample(ts, -1L, ampA, level, charging, healthStatusCode, tempC);
+    }
+
+    public synchronized void onSample(long ts, long elapsedMs, double ampA, int level,
+                                      boolean charging, int healthStatusCode, double tempC) {
         if (healthStatusCode > 0 && healthStatusCode != statusCode) {
             statusCode = healthStatusCode;
             recompute(ts, false);
@@ -190,7 +259,7 @@ public final class HealthTracker {
             }
         }
 
-        int est = session.onSample(ts, ampA, level, charging);
+        int est = session.onSample(ts, elapsedMs, ampA, level, charging);
         if (est > 0) {
             int avg = session.averageMah();
             result.measuredMah = avg > 0 ? avg : est;
@@ -204,7 +273,8 @@ public final class HealthTracker {
 
     private void recompute(long ts, boolean wasCapacityBased) {
         HealthEstimator.Result r = HealthEstimator.evaluate(
-                designMah, fullMah, effectiveMeasured(), cycles, statusCode, peakTemp, sohPct);
+                designMah, fullMah, effectiveMeasured(), cycles, statusCode, peakTemp,
+                sohPct, session.confidence());
         result = r;
         if (r.capacityBased && !wasCapacityBased) {
             updatedTs = ts; // 首次拿到容量口径的结果，记一次"测量时间"
@@ -221,7 +291,7 @@ public final class HealthTracker {
     /* ---------------- 对外读取 ---------------- */
 
     public HealthEstimator.Result result() {
-        return result;
+        return result.copy();
     }
 
     public long updatedTs() {
@@ -256,18 +326,24 @@ public final class HealthTracker {
         return HealthSession.MIN_LEVEL_DELTA;
     }
 
-    /**
-     * 测量进度 0..1。
-     *
-     * 出结果需要同时满足"电量涨够"和"电荷充够"，所以取两者的较小值 ——
-     * 用最大值会让用户看着条走满了却迟迟没结果，体感更差。
-     */
     /** 一次测量需要充入的电荷量 mAh，界面用来算进度 */
     public int progressTargetMah() {
-        int c = designMah > 0 ? designMah : session.averageMah();
-        if (c <= 0) return HealthSession.MIN_ADDED_MAH;
-        return Math.max(HealthSession.MIN_ADDED_MAH,
-                Math.round(c * HealthSession.MIN_LEVEL_DELTA / 100f));
+        int designTarget = designMah > 0
+                ? Math.round(designMah * HealthSession.MIN_LEVEL_DELTA / 100f)
+                : 0;
+        int measured = session.averageMah();
+        int measuredTarget = measured > 0
+                && HealthEstimator.isPlausibleMeasured(designMah, measured)
+                ? Math.round(measured * HealthSession.MIN_LEVEL_DELTA / 100f)
+                : 0;
+        int target;
+        if (designTarget > 0 && measuredTarget > 0) {
+            // 电池衰减时，按实际容量算目标，进度条不会在结果出现前卡在 68%
+            target = Math.min(designTarget, measuredTarget);
+        } else {
+            target = Math.max(designTarget, measuredTarget);
+        }
+        return Math.max(HealthSession.MIN_ADDED_MAH, target);
     }
 
     /**

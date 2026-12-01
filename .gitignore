@@ -20,6 +20,9 @@ Thumbs.db
 *.keystore
 keystore.properties
 
+# 给 Agent 的本地项目记忆，不提交
+AGENTS.md
+
 # 测试与日志
 *.log
 captures/

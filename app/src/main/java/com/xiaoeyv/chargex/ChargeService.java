@@ -11,9 +11,17 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.os.Build;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.util.Log;
+
+import com.xiaoeyv.chargex.navigation.AppNavigator;
+import com.xiaoeyv.chargex.policy.ChargeStatePolicy;
+import com.xiaoeyv.chargex.state.AppContainer;
+import com.xiaoeyv.chargex.state.ChargeRepository;
+import com.xiaoeyv.chargex.state.DeviceInfoProbe;
 
 /**
  * 前台服务：1 秒一次采样，锁屏/切后台不断。通知栏同步显示实时读数。
@@ -22,59 +30,77 @@ public class ChargeService extends Service {
 
     public static final String ACTION_STOP = "com.xiaoeyv.chargex.action.STOP";
 
+    private static final String TAG = "ChargeService";
     private static final String CHANNEL_ID = "charge_monitor";
     private static final int NOTIF_ID = 0x1001;
     private static final long SAMPLE_INTERVAL_MS = 1000L;
-    private static final long NOTIF_INTERVAL_MS = 5000L;
+    /** 采样在跑就续期；服务异常退出时最多多耗 10 分钟电 */
+    private static final long WAKELOCK_TIMEOUT_MS = 10 * 60 * 1000L;
 
-    private final Handler handler = new Handler(Looper.getMainLooper());
-    private Sampler sampler;
-    private PowerManager.WakeLock wakeLock;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private AppContainer container;
+    private ChargeRepository repository;
+    private volatile HandlerThread sampleThread;
+    private volatile Handler sampleHandler;
+    private volatile Sampler sampler;
+    private volatile PowerManager.WakeLock wakeLock;
     private BroadcastReceiver batteryReceiver;
-    private long lastNotifAt;
 
+    /**
+     * 采样线程：sysfs 是文件 IO，不能放在主线程。
+     * 这里只负责读，读到的快照 post 回主线程发布。
+     */
     private final Runnable tick = new Runnable() {
         @Override
         public void run() {
-            Reading r = sampler.sample();
-            Reading snap = new Reading();
-            snap.copyFrom(r);
-            SampleStore.LATEST = snap;
-            SampleStore.RING.add(r.timeMs, r.volt, r.amp, r.tempC,
-                    PowerMath.isCharging(r.status), r.level);
-            SampleStore.SOURCE = r.sysfs ? "sysfs" : "BatteryManager";
-
-            HealthTracker health = SampleStore.HEALTH;
-            if (health != null) {
-                health.onSample(r.timeMs, r.amp, r.level, PowerMath.isCharging(r.status),
-                        r.health, r.tempC);
+            try {
+                if (sampler == null) return;
+                PowerManager.WakeLock lock = wakeLock;
+                if (lock != null && !lock.isHeld()) {
+                    try {
+                        lock.acquire(WAKELOCK_TIMEOUT_MS);
+                    } catch (Exception ignored) {
+                    }
+                }
+                Reading r = sampler.sample();
+                Reading snap = new Reading();
+                snap.copyFrom(r);
+                mainHandler.post(() -> publish(snap));
+            } catch (RuntimeException e) {
+                Log.w(TAG, "sampling failed", e);
+            } finally {
+                Handler h = sampleHandler;
+                if (h != null) h.postDelayed(this, SAMPLE_INTERVAL_MS);
             }
-
-            long now = System.currentTimeMillis();
-            if (now - lastNotifAt >= NOTIF_INTERVAL_MS) {
-                lastNotifAt = now;
-                updateNotification(snap);
-            }
-            handler.postDelayed(this, SAMPLE_INTERVAL_MS);
         }
     };
+
+    /** 主线程发布：更新仓库、健康度与通知，避免 UI 读到半帧数据 */
+    private void publish(Reading snap) {
+        repository.publish(snap);
+        container.health().onSample(snap.timeMs, snap.elapsedMs, snap.amp, snap.level,
+                ChargeStatePolicy.isCharging(snap.status), snap.health, snap.tempC);
+        updateNotification(snap);
+    }
 
     @Override
     public void onCreate() {
         super.onCreate();
-        sampler = new Sampler(this);
-        SampleStore.SOURCE_PATH = sampler.sysfsPath();
+        container = ChargeXApp.from(this).container();
+        repository = container.repository();
         createChannel();
 
-        HealthTracker health = HealthTracker.get(this);
-        DeviceInfo dev = SampleStore.DEVICE;
-        health.setDeviceInfo(sampler.designMah(), sampler.fullMah(), sampler.cycleCount(),
-                sampler.battery().health(), dev == null ? -1 : dev.sohPct);
+        // 设备探测涉及 sysfs / PowerProfile，放在采样线程，不能拖主线程。
+        sampleThread = new HandlerThread("charge-sampler");
+        sampleThread.start();
+        sampleHandler = new Handler(sampleThread.getLooper());
+        sampleHandler.post(this::initSampler);
 
         batteryReceiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
-                sampler.onBatteryIntent(intent);
+                Sampler s = sampler;
+                if (s != null) s.onBatteryIntent(intent);
             }
         };
         registerReceiver(batteryReceiver, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
@@ -84,10 +110,32 @@ public class ChargeService extends Service {
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "charge:sampling");
             wakeLock.setReferenceCounted(false);
             try {
-                wakeLock.acquire();
+                wakeLock.acquire(WAKELOCK_TIMEOUT_MS);
             } catch (Exception ignored) {
             }
         }
+    }
+
+    /** 在采样线程复用已缓存的设备探测结果，避免 Activity 与 Service 重复探测。 */
+    private void initSampler() {
+        if (sampleThread == null || container == null) return;
+        Sampler s;
+        try {
+            DeviceInfoProbe.Result dev = container.deviceProbe().ensure();
+            s = new Sampler(this, dev.info);
+        } catch (RuntimeException e) {
+            Log.e(TAG, "sampler init failed", e);
+            return;
+        }
+        sampler = s;
+        mainHandler.post(() -> {
+            if (sampleThread == null) return;
+            repository.setSourcePath(s.sysfsPath());
+            if (repository.isRunning() && sampleHandler != null) {
+                sampleHandler.removeCallbacks(tick);
+                sampleHandler.post(tick);
+            }
+        });
     }
 
     @Override
@@ -98,17 +146,31 @@ public class ChargeService extends Service {
         }
         // 首帧还没有读数，先给个"等待"文案，避免通知栏闪现 0.000V
         startForeground(NOTIF_ID, buildNotification(null));
-        SampleStore.RUNNING = true;
-        SampleStore.SOURCE = sampler.sysfsAvailable() ? "sysfs" : "BatteryManager";
-        handler.removeCallbacks(tick);
-        handler.post(tick);
+        repository.setRunning(true);
+        Sampler s = sampler;
+        if (s != null) {
+            repository.setSource(s.sysfsAvailable() ? "sysfs" : "BatteryManager");
+            if (sampleHandler != null) {
+                sampleHandler.removeCallbacks(tick);
+                sampleHandler.post(tick);
+            }
+        }
+        // sampler 还没初始化时，initSampler() 完成后会负责启动第一次 tick
         return START_STICKY;
     }
 
     @Override
     public void onDestroy() {
-        handler.removeCallbacksAndMessages(null);
-        SampleStore.RUNNING = false;
+        mainHandler.removeCallbacksAndMessages(null);
+        if (sampleHandler != null) {
+            sampleHandler.removeCallbacksAndMessages(null);
+            sampleHandler = null;
+        }
+        if (sampleThread != null) {
+            sampleThread.quitSafely();
+            sampleThread = null;
+        }
+        repository.setRunning(false);
         if (batteryReceiver != null) {
             try {
                 unregisterReceiver(batteryReceiver);
@@ -154,14 +216,8 @@ public class ChargeService extends Service {
                 .setShowWhen(false)
                 .setContentIntent(openAppIntent());
 
-        if (r != null) {
-            double w = r.powerW();
-            if (!Double.isNaN(w)) {
-                // 用功率占 150W 的比例做一条进度条，纯视觉参考
-                int p = (int) Math.round(Math.min(1.0, Math.abs(w) / 150.0) * 100);
-                b.setProgress(100, p, false);
-            }
-        }
+        // 通知栏不显示进度条：|功率|/150W 的刻度既不是电量也不是充满进度，
+        // 容易被误读成“电池快没电了”。实时读数交给 contentText 表达。
         return b.build();
     }
 
@@ -177,21 +233,22 @@ public class ChargeService extends Service {
     private String summary(Reading r) {
         if (r == null) return getString(R.string.notif_waiting);
         StringBuilder sb = new StringBuilder();
-        sb.append(PowerMath.fmt(r.volt, 3)).append("V  ")
-                .append(PowerMath.fmt(r.amp, 3)).append("A  ")
-                .append(PowerMath.fmt(r.powerW(), 2)).append("W");
+        // 通知栏保留符号：充电为正、放电为负
+        sb.append(fmtOrDash(r.volt, 3)).append("V  ")
+                .append(fmtOrDash(r.amp, 3)).append("A  ")
+                .append(fmtOrDash(r.powerW(), 2)).append("W");
         if (!Double.isNaN(r.tempC)) {
             sb.append("  ").append(PowerMath.fmt(r.tempC, 1)).append("°C");
         }
         return sb.toString();
     }
 
+    private static String fmtOrDash(double value, int digits) {
+        return Double.isNaN(value) ? "--" : PowerMath.fmt(value, digits);
+    }
+
     private PendingIntent openAppIntent() {
-        Intent i = new Intent(this, MainActivity.class);
-        i.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-        int flags = PendingIntent.FLAG_UPDATE_CURRENT;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) flags |= PendingIntent.FLAG_IMMUTABLE;
-        return PendingIntent.getActivity(this, 0, i, flags);
+        return AppNavigator.openApp(this);
     }
 
     public static void start(Context ctx) {

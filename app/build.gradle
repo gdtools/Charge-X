@@ -2,6 +2,11 @@ plugins {
     id 'com.android.application'
 }
 
+// 有稳定 release keystore 时优先使用；没有则退回 debug key（仅适合本地/临时安装）。
+// CI 通过 GitHub Secrets 注入这些环境变量，避免每次发布生成不同证书。
+def releaseStore = System.getenv("RELEASE_STORE_FILE")
+def hasReleaseSigning = releaseStore != null && !releaseStore.trim().isEmpty()
+
 android {
     namespace 'com.xiaoeyv.chargex'
     compileSdk 35
@@ -11,9 +16,21 @@ android {
         minSdk 24
         targetSdk 34
         // 语义化版本：major * 10000 + minor * 100 + patch
-        versionCode 10000
-        versionName "1.0.0"
-        resourceConfigurations += ['zh', 'en']
+        // 每次更新必须递增，versionCode 与 versionName 对应
+        versionCode 10100
+        versionName "1.1.0"
+        resourceConfigurations += ['zh']
+    }
+
+    signingConfigs {
+        release {
+            if (hasReleaseSigning) {
+                storeFile file(releaseStore)
+                storePassword System.getenv("RELEASE_STORE_PASSWORD")
+                keyAlias System.getenv("RELEASE_KEY_ALIAS")
+                keyPassword System.getenv("RELEASE_KEY_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
@@ -27,8 +44,8 @@ android {
             minifyEnabled true
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            // 无正式证书，用 debug key 签名以便直接安装
-            signingConfig signingConfigs.debug
+            // 有稳定 keystore 用它；没有才退回 debug key（版本间不可覆盖升级）
+            signingConfig hasReleaseSigning ? signingConfigs.release : signingConfigs.debug
         }
     }
 
@@ -44,10 +61,25 @@ android {
     }
 
     lint {
-        abortOnError false
+        // 现在 Lint 没有 Error；保留警告作为报告，但不要让新 API/权限错误静默通过
+        abortOnError true
+        checkReleaseBuilds true
     }
 }
 
 dependencies {
     testImplementation 'junit:junit:4.13.2'
+}
+
+// CI 发布必须使用稳定签名；本地仍可用 debug key 直接安装临时包。
+tasks.register('checkReleaseSigning') {
+    doLast {
+        if (System.getenv('CI') == 'true' && !hasReleaseSigning) {
+            throw new GradleException('CI release build requires RELEASE_STORE_FILE / RELEASE_KEYSTORE_BASE64')
+        }
+    }
+}
+
+tasks.matching { it.name == 'assembleRelease' }.configureEach {
+    dependsOn 'checkReleaseSigning'
 }

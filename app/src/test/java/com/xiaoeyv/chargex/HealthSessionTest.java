@@ -89,6 +89,19 @@ public class HealthSessionTest {
         assertTrue(s.addedMah() > 0);
         s.onSample(T0 + 121_000L, 2.0, 69, true); // 电量计回跳 1%
         assertEquals(0, s.progressMah());
+        assertEquals(69, s.anchorLevel());
+    }
+
+    @Test
+    public void levelDropBelowTrustedRangeClearsAnchor() {
+        HealthSession s = new HealthSession();
+        for (int i = 0; i <= 120; i++) {
+            s.onSample(T0 + i * 1000L, 2.0, 50, true);
+        }
+        assertTrue(s.addedMah() > 0);
+        s.onSample(T0 + 121_000L, 2.0, 10, true); // 低 SOC 非线性区，不能重锚
+        assertEquals(-1, s.anchorLevel());
+        assertEquals(0, s.progressMah());
     }
 
     /**
@@ -182,5 +195,75 @@ public class HealthSessionTest {
         s.restore(64, 0.0, T0, 3, 9600.0, -1);
         assertEquals(1, s.estimateCount());
         assertEquals(3200, s.averageMah());
+    }
+
+    @Test
+    public void confidenceStartsAtZeroAndGrowsWithStableSamples() {
+        HealthSession s = new HealthSession();
+        assertEquals(0f, s.confidence(), 0.0001f);
+
+        long ts = T0;
+        for (int c = 0; c < 5; c++) {
+            for (int i = 0; i <= 1200; i++) {
+                s.onSample(ts + i * 1000L, 2.0, 30 + i / 60, true);
+            }
+            ts += 1_200_000L;
+            s.onSample(ts, -1.0, 30, false); // 放电回 30%，准备下一段
+            ts += 1000L;
+        }
+
+        assertEquals(5, s.estimateCount());
+        assertTrue("稳定样本的置信度应明显高于单样本", s.confidence() > 0.7f);
+        assertTrue(s.averageMah() > 3200 && s.averageMah() < 3450);
+    }
+
+    @Test
+    public void lowQualityEstimateHasLessInfluence() {
+        HealthSession s = new HealthSession();
+        long ts = T0;
+
+        // 高质量：2A 充 20 分钟，充入约 667mAh，估计约 3333mAh
+        for (int i = 0; i <= 1200; i++) {
+            s.onSample(ts + i * 1000L, 2.0, 30 + i / 60, true);
+        }
+        ts += 1_200_000L;
+
+        // 低质量：0.2A 充 20 分钟，只充入约 67mAh，单次估计约 334mAh
+        for (int i = 0; i <= 1200; i++) {
+            s.onSample(ts + i * 1000L, 0.2, 50 + i / 60, true);
+        }
+
+        assertEquals(2, s.estimateCount());
+        // 简单平均会被拉到约 1834；质量加权后仍应明显靠近高质量样本
+        assertTrue("低质量样本不应把均值拖到简单平均附近",
+                s.averageMah() > 2500 && s.averageMah() < 3000);
+    }
+
+    @Test
+    public void longUnplugResetsSessionEvenWhenSamplingContinues() {
+        HealthSession s = new HealthSession();
+        s.onSample(T0, 2.0, 50, true);
+        for (int i = 1; i <= 100; i++) {
+            s.onSample(T0 + i * 1000L, 2.0, 51, true);
+        }
+        assertTrue(s.addedMah() > 0);
+
+        // 拔线 5 分钟，期间服务仍在采样放电，但会话时钟不能被非充电帧推进
+        for (int i = 1; i <= 300; i++) {
+            s.onSample(T0 + 100_000L + i * 1000L, -1.0, 50, false);
+        }
+        assertEquals(-1, s.onSample(T0 + 401_000L, 2.0, 50, true));
+        assertEquals(0, s.progressMah());
+    }
+
+    @Test
+    public void restoreWithSamplesKeepsWeightsAndConfidence() {
+        HealthSession s = new HealthSession();
+        s.restoreWithSamples(64, 100.0, T0,
+                new int[]{3200, 3400, 3600}, new double[]{1.0, 0.8, 0.6}, 3600);
+        assertEquals(3, s.estimateCount());
+        assertEquals(3367, s.averageMah());
+        assertTrue(s.confidence() > 0.3f);
+        assertEquals(100, s.progressMah());
     }
 }

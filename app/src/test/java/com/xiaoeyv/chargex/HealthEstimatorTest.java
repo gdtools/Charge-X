@@ -77,6 +77,24 @@ public class HealthEstimatorTest {
     }
 
     @Test
+    public void goodStatusAloneIsNotHealthEvidence() {
+        // 系统只报“状态正常”，不代表容量健康；没有容量/循环/高温数据时必须待测。
+        HealthEstimator.Result r = HealthEstimator.evaluate(
+                -1, -1, -1, -1, HealthEstimator.HEALTH_GOOD, Float.NaN);
+        assertEquals(-1, r.score);
+        assertFalse(r.known());
+        assertEquals("待测", HealthEstimator.grade(r.score));
+    }
+
+    @Test
+    public void unknownStatusAloneIsNotHealthEvidence() {
+        HealthEstimator.Result r = HealthEstimator.evaluate(
+                -1, -1, -1, -1, HealthEstimator.HEALTH_UNKNOWN, Float.NaN);
+        assertEquals(-1, r.score);
+        assertFalse(r.known());
+    }
+
+    @Test
     public void deadBatteryScoresLow() {
         HealthEstimator.Result r = HealthEstimator.evaluate(-1, -1, -1, -1, HealthEstimator.HEALTH_DEAD, Float.NaN);
         assertEquals(60, r.score);
@@ -232,5 +250,77 @@ public class HealthEstimatorTest {
         assertEquals(100, r.capacityPct);
         assertEquals(0, r.lossMah());
         assertEquals(4400, r.actualMah());
+    }
+
+    /* ---- 实测 + 循环/温度模型的加权融合 ---- */
+
+    @Test
+    public void modelCapacityUsesCyclesAndHeat() {
+        // 500 次循环约剩 80%
+        assertEquals(3520, HealthEstimator.modelCapacityMah(4400, 500, Float.NaN));
+        // 500 次循环 + 47°C 峰值：20% + 8% 衰减
+        assertEquals(3168, HealthEstimator.modelCapacityMah(4400, 500, 47f));
+        // 没有循环数据，只有高温：只扣高温那一档
+        assertEquals(4048, HealthEstimator.modelCapacityMah(4400, 0, 47f));
+        // 什么证据都没有：不要凭空造模型
+        assertEquals(-1, HealthEstimator.modelCapacityMah(4400, 0, Float.NaN));
+        assertEquals(-1, HealthEstimator.modelCapacityMah(4400, -1, 40f));
+    }
+
+    @Test
+    public void blendedCapacityIsWeightedNotAdded() {
+        // 0.76 × 4000 + 0.24 × 3520 = 3884.8，而不是 4000/3520 的损耗相加
+        assertEquals(0.76f, HealthEstimator.blendMeasuredWeight(0.6f), 0.0001f);
+        assertEquals(3885, HealthEstimator.blendCapacity(4000, 3520, 0.76f));
+
+        HealthEstimator.Result r = HealthEstimator.evaluate(
+                4400, -1, 4000, 500, -1, Float.NaN, -1, 0.6f);
+        assertEquals(HealthEstimator.SRC_BLENDED, r.source);
+        assertEquals(4000, r.measuredMah);
+        assertEquals(3520, r.modelMah);
+        assertEquals(3885, r.actualMah());
+        assertEquals(88, r.capacityPct);
+        assertEquals(3885, r.blendedMah);
+        assertEquals(0.6f, r.confidence, 0.0001f);
+        assertTrue(r.percentBased());
+    }
+
+    @Test
+    public void hardwareFullCapacitySkipsModelBlend() {
+        // 系统满充容量明显低于标称时，它是硬件读数，优先级高于模型
+        HealthEstimator.Result r = HealthEstimator.evaluate(
+                4400, 3800, 3740, 500, -1, 47f, -1, 0.8f);
+        assertEquals(HealthEstimator.SRC_FULL, r.source);
+        assertEquals(3800, r.actualMah());
+        assertEquals(-1, r.modelMah);
+        assertEquals(-1, r.blendedMah);
+        assertFalse(r.measuredBased);
+    }
+
+    @Test
+    public void sohStillWinsOverModelBlend() {
+        HealthEstimator.Result r = HealthEstimator.evaluate(
+                4400, 3800, 3000, 500, -1, 47f, 64, 0.8f);
+        assertEquals(HealthEstimator.SRC_SOH, r.source);
+        assertEquals(2816, r.actualMah());
+        assertEquals(-1, r.modelMah);
+        assertEquals(-1, r.blendedMah);
+    }
+
+    @Test
+    public void blendWeightClampsToSafeRange() {
+        assertEquals(0.55f, HealthEstimator.blendMeasuredWeight(-1f), 0.0001f);
+        assertEquals(0.90f, HealthEstimator.blendMeasuredWeight(2f), 0.0001f);
+    }
+
+    @Test
+    public void implausibleFullCapacityIsIgnored() {
+        // 4400mAh 电池报 1000mAh 满充容量，节点语义显然不对，不能得出 23% 健康度
+        assertFalse(HealthEstimator.isPlausibleFull(4400, 1000));
+        HealthEstimator.Result r = HealthEstimator.evaluate(
+                4400, 1000, 3000, -1, -1, Float.NaN);
+        assertEquals(HealthEstimator.SRC_MEASURED, r.source);
+        assertEquals(3000, r.actualMah());
+        assertEquals(68, r.capacityPct);
     }
 }

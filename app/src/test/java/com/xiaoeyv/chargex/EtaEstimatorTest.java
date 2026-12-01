@@ -62,7 +62,8 @@ public class EtaEstimatorTest {
         SampleRing ring = new SampleRing();
         long base = 1_700_000_000_000L;
         for (int i = 0; i < 60; i++) {
-            ring.add(base + i * 1000L, 4.2, 2.0, 33.0, true, 60 + i / 10);
+            ring.add(base + i * 1000L, 4.2, 2.0, 33.0,
+                    PowerMath.STATUS_CHARGING, 60 + i / 10);
         }
         assertEquals(65, ring.latestLevel());
 

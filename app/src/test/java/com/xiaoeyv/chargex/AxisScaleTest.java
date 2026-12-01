@@ -75,4 +75,32 @@ public class AxisScaleTest {
         int ticks = Math.round((s[1] - s[0]) / s[2]);
         assertTrue("刻度过多会挤成一团: " + ticks, ticks <= 6);
     }
+
+    @Test
+    public void oneSidedExtremeDoesNotCreateHugeEmptyTop() {
+        // 5W 基线 + 一次 100W 峰值：上界不应该为了对称被推到 150W
+        float[] s = AxisScale.compute(5f, 100f, 1f, 3, true);
+        assertTrue(s[0] <= 5f);
+        assertTrue(s[1] >= 100f);
+        assertTrue("上界空白不应超过一个步长", s[1] - 100f <= s[2] + 1e-4f);
+        assertTrue("全正功率不应出现负的下界", s[0] >= 0f);
+    }
+
+    @Test
+    public void flatPositiveDataExpandsUpwardOnly() {
+        // 功率一直在 0.001~0.003W 抖动：不要为了对称画到负数区
+        float[] s = AxisScale.compute(0.001f, 0.003f, 0.5f, 3, true);
+        assertTrue(s[0] >= 0f);
+        assertTrue(s[1] - s[0] >= 0.5f);
+    }
+
+    @Test
+    public void allNegativeDataKeepsZeroAtTop() {
+        // 电流或功率全是负值时，0 线必须贴在量程上沿，
+        // 填充面积才有合法的 0 基线，不会看起来像“负无穷”
+        float[] s = AxisScale.compute(-3.5f, -0.2f, 0.5f, 3, true);
+        assertEquals(0f, s[1], 1e-4f);
+        assertTrue(s[0] < 0f);
+        assertTrue(s[2] > 0f);
+    }
 }

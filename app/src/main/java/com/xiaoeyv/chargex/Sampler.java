@@ -4,7 +4,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.os.SystemClock;
 
-import java.util.Map;
+import com.xiaoeyv.chargex.state.DeviceInfoProbe;
 
 /**
  * 双通道采样聚合：sysfs 优先（秒级实时），官方 API 兜底/校准。
@@ -16,8 +16,17 @@ public final class Sampler {
     private final SysfsSource sysfs;
     private final Reading reading = new Reading();
 
-    /** sysfs 电流单位倍率：1=µA，1000=mA（由官方值自动校准） */
+    /** sysfs 电流单位倍率：1=µA，1000=mA（由官方值或电荷计校准） */
     private int currentScale = 1;
+    /**
+     * 只有校准成功后才按 currentScale 解释 sysfs 电流。
+     * 官方 CURRENT_NOW 不可用、电荷计又校不出来时，宁可显示“无数据”，
+     * 也不能默认按 µA 解释 mA 节点（会静默缩小 1000 倍）。
+     */
+    private boolean currentUnitKnown;
+    /** 电荷计校准现场：µAh + 单调时钟，用于在官方电流缺失时反推电流 */
+    private long lastChargeUah = Long.MIN_VALUE;
+    private long lastChargeMono;
     private int tick;
 
     /** 电池健康用的静态信息，只在构造时读一次（这些节点不会每秒变化） */
@@ -25,100 +34,24 @@ public final class Sampler {
     private int fullMah = -1;
     private int cycleCount = -1;
 
-    public Sampler(Context ctx) {
+    /**
+     * @param initial 已探测好的设备静态信息；由 DeviceProbeCoordinator 提供，Sampler 不再自行探测。
+     */
+    public Sampler(Context ctx, DeviceInfo initial) {
         this.app = ctx.getApplicationContext();
         this.bat = new BatterySource(app);
         this.sysfs = SysfsSource.detect();
-        readDeviceHealthInfo();
+        if (initial != null) {
+            designMah = initial.designMah;
+            fullMah = initial.fullMah;
+            cycleCount = initial.cycles;
+        }
     }
 
-    /** 一次性把静态信息全部探测出来，结果同时写进 SampleStore.DEVICE 供界面展示 */
-    private void readDeviceHealthInfo() {
-        DeviceInfo d = probeDevice(app, bat);
-        designMah = d.designMah;
-        fullMah = d.fullMah;
-        cycleCount = d.cycles;
-        SampleStore.DEVICE = d;
-    }
-
-    /**
-     * 探测设备静态信息。四条通道依次兜底：
-     * sysfs 单节点 → sysfs uevent → BatteryManager EXTRA → PowerProfile 标称容量。
-     *
-     * 纯读取，不注册任何接收器，界面侧也能直接调用。
-     */
+    /** 兼容旧调用；真正实现只有 {@link DeviceInfoProbe} 一份。 */
+    @Deprecated
     public static DeviceInfo probeDevice(Context ctx, BatterySource bat) {
-        DeviceInfo d = new DeviceInfo();
-        SysfsSource sysfs = SysfsSource.detect();
-
-        if (sysfs != null) {
-            d.batteryPath = sysfs.path();
-            Map<String, String> ue = sysfs.readUevent();
-
-            d.name = SysfsSource.ueText(ue, "NAME");
-            d.statusText = SysfsSource.ueText(ue, "STATUS");
-            d.healthText = SysfsSource.ueText(ue, "HEALTH");
-
-            d.technology = sysfs.readText(SysfsSource.NODE_TECHNOLOGY);
-            if (d.technology == null) d.technology = SysfsSource.ueText(ue, "TECHNOLOGY");
-
-            int design = PowerMath.chargeToMah(sysfs.readLong(SysfsSource.NODE_CHARGE_FULL_DESIGN));
-            if (design > 0) {
-                d.designSource = "sysfs";
-            } else {
-                design = PowerMath.chargeToMah(SysfsSource.ueLong(ue, "CHARGE_FULL_DESIGN"));
-                if (design > 0) d.designSource = "uevent";
-            }
-            d.designMah = design;
-
-            int full = PowerMath.chargeToMah(sysfs.readLong(SysfsSource.NODE_CHARGE_FULL));
-            if (full <= 0) full = PowerMath.chargeToMah(SysfsSource.ueLong(ue, "CHARGE_FULL"));
-            d.fullMah = full;
-
-            long c = sysfs.readLong(SysfsSource.NODE_CYCLE_COUNT);
-            if (c <= 0) c = SysfsSource.ueLong(ue, "CYCLE_COUNT");
-            if (c > 0 && c < 100_000) d.cycles = (int) c;
-        }
-
-        if (bat != null) {
-            if (d.technology == null) d.technology = bat.technology();
-            if (d.cycles < 0) d.cycles = bat.cycleCount();
-            d.maxChargingUa = bat.maxChargingUa();
-            d.maxChargingUv = bat.maxChargingUv();
-        }
-
-        // 设计容量最后一档：系统 PowerProfile 里的标称值
-        if (d.designMah <= 0 && ctx != null) {
-            int pp = PowerProfileSource.batteryCapacityMah(ctx);
-            if (pp > 0) {
-                d.designMah = pp;
-                d.designSource = "power_profile";
-            }
-        }
-
-        d.chargerPath = SysfsSource.chargerDir();
-        d.chargerMaxMv = SysfsSource.chargerMaxVoltageMv();
-        d.chargerMaxMa = SysfsSource.chargerMaxCurrentMa();
-        // 最后探一次：有没有机型直接给了健康度百分比
-        d.sohPct = SysfsSource.probeSohPct();
-        return d;
-    }
-
-    /**
-     * 服务未启动时（用户关掉了记录），界面也能拿到容量、循环次数与设备信息，
-     * 否则健康卡会一直停在"待测"。
-     */
-    public static void feedDeviceInfo(Context ctx, HealthTracker health) {
-        if (ctx == null) return;
-        try {
-            BatterySource bat = new BatterySource(ctx.getApplicationContext());
-            DeviceInfo d = probeDevice(ctx, bat);
-            SampleStore.DEVICE = d;
-            if (health != null) {
-                health.setDeviceInfo(d.designMah, d.fullMah, d.cycles, bat.health(), d.sohPct);
-            }
-        } catch (Exception ignored) {
-        }
+        return DeviceInfoProbe.probe(ctx, bat).info;
     }
 
     public int designMah() {
@@ -149,9 +82,44 @@ public final class Sampler {
         return sysfs == null ? "-" : sysfs.path();
     }
 
-    /** 采样一帧。返回的对象每秒复用，调用方需立刻取值 */
+    /**
+     * 官方 CURRENT_NOW 不可用时，用 CHARGE_COUNTER 的增量反推电流：
+     * ΔµAh × 3_600_000 / Δms = µA。
+     * 至少要跨 10 秒、电流至少 10mA，避免读数分辨率和瞬时抖动导致误判。
+     */
+    private void calibrateWithChargeCounter(long rawCurrent, long mono) {
+        int chargeUahInt = bat.chargeCounterUah();
+        if (PowerMath.isInvalid(chargeUahInt) || chargeUahInt <= 0) {
+            lastChargeUah = Long.MIN_VALUE;
+            lastChargeMono = 0;
+            return;
+        }
+        long chargeUah = chargeUahInt;
+        if (lastChargeUah == Long.MIN_VALUE || lastChargeMono <= 0) {
+            lastChargeUah = chargeUah;
+            lastChargeMono = mono;
+            return;
+        }
+
+        long dt = mono - lastChargeMono;
+        if (dt < 10_000L) return;
+
+        double inferredUa = (chargeUah - lastChargeUah) * 3_600_000.0 / dt;
+        if (Math.abs(inferredUa) >= 10_000
+                && Math.abs(inferredUa) < Integer.MAX_VALUE) {
+            int s = PowerMath.detectCurrentScale((int) Math.round(inferredUa), rawCurrent);
+            if (s != 0) {
+                currentScale = s;
+                currentUnitKnown = true;
+            }
+        }
+        lastChargeUah = chargeUah;
+        lastChargeMono = mono;
+    }
+
     public Reading sample() {
         long now = System.currentTimeMillis();
+        long mono = SystemClock.elapsedRealtime();
         // 粘性广播由系统广播驱动；这里兜底定期刷新，防止个别机型不回调
         if ((tick++ % 5) == 0) bat.refresh(app);
 
@@ -159,7 +127,8 @@ public final class Sampler {
         long mv = bat.voltageMv();
         long tenths = bat.tempTenths();
         int curUaInt = bat.currentNowUa();
-        long curUa = PowerMath.isInvalid(curUaInt) ? Long.MIN_VALUE : curUaInt;
+        boolean officialValid = !PowerMath.isInvalid(curUaInt) && curUaInt != 0;
+        long curUa = officialValid ? curUaInt : Long.MIN_VALUE;
         boolean usedSysfs = false;
 
         if (sysfs != null) {
@@ -175,17 +144,29 @@ public final class Sampler {
             }
             long c = sysfs.readLong(SysfsSource.NODE_CURRENT);
             if (c != Long.MIN_VALUE) {
+                usedSysfs = true;
                 if (c != 0) {
                     int s = PowerMath.detectCurrentScale(curUaInt, c);
-                    if (s != 0) currentScale = s; // 0=官方值不可用，沿用上次判断
+                    if (s != 0) {
+                        currentScale = s;
+                        currentUnitKnown = true;
+                    } else if (!currentUnitKnown) {
+                        // 官方值不可用时，用电荷计增量做一次慢校准
+                        calibrateWithChargeCounter(c, mono);
+                    }
+                    if (currentUnitKnown) {
+                        curUa = c * currentScale;
+                    } else if (!officialValid) {
+                        // 单位未知且没有官方值：不猜，交给 UI 显示“无数据”
+                        curUa = Long.MIN_VALUE;
+                    }
+                    // officialValid 且单位未知时保留官方电流，避免把唯一可用值丢掉
                 }
-                curUa = c * currentScale;
-                usedSysfs = true;
             }
         }
 
         // 合理性校验：手机任何时刻功率都不会超过 300W，超了说明 sysfs 单位是 mA
-        if (curUa != Long.MIN_VALUE && mv > 0 && currentScale == 1) {
+        if (curUa != Long.MIN_VALUE && mv > 0 && currentScale == 1 && currentUnitKnown) {
             double w = Math.abs(PowerMath.watt(mv, curUa));
             if (w > 300) {
                 currentScale = 1000;
@@ -193,16 +174,20 @@ public final class Sampler {
             }
         }
 
+        int plugged = bat.plugged();
         long normUa = curUa == Long.MIN_VALUE
                 ? Long.MIN_VALUE
                 : PowerMath.normalizeCurrentUa(curUa, status, false);
+        // 拔掉充电器后一律按放电处理：部分 ROM 的 current_now 是绝对值，符号不可信
+        normUa = PowerMath.forceDischargeWhenUnplugged(normUa, plugged, status);
 
         reading.timeMs = now;
+        reading.elapsedMs = mono;
         reading.volt = mv > 0 ? PowerMath.mvToVolt(mv) : Double.NaN;
         reading.amp = normUa == Long.MIN_VALUE ? Double.NaN : PowerMath.uaToAmp(normUa);
         reading.tempC = tenths == Long.MIN_VALUE ? Double.NaN : PowerMath.tenthsToCelsius(tenths);
         reading.status = status;
-        reading.plugged = bat.plugged();
+        reading.plugged = plugged;
         reading.health = bat.health();
         reading.level = bat.level();
         reading.sysfs = usedSysfs;
@@ -213,8 +198,4 @@ public final class Sampler {
         return reading;
     }
 
-    /** 设备启动至今的单调时钟，仅用于调试日志对齐，不参与业务 */
-    public static long uptimeMs() {
-        return SystemClock.elapsedRealtime();
-    }
 }

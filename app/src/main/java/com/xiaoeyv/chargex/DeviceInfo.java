@@ -40,9 +40,6 @@ public final class DeviceInfo {
      */
     public int sohPct = -1;
 
-    /** 健康度来源，界面用来标注口径：sysfs_soh / sysfs_full / measured / score */
-    public String healthSource = "score";
-
     /** 充电器声明的最大电压 mV；-1 未知 */
     public long chargerMaxMv = -1;
     /** 充电器声明的最大电流 mA；-1 未知 */
@@ -50,7 +47,7 @@ public final class DeviceInfo {
 
     /** BatteryManager 声明最大充电电流 µA（Integer.MIN_VALUE = 不支持） */
     public int maxChargingUa = Integer.MIN_VALUE;
-    /** BatteryManager 声明最大充电电压 mV（Integer.MIN_VALUE = 不支持） */
+    /** 厂商扩展的最大充电电压原始值（可能是 mV 或 µV，Integer.MIN_VALUE = 不支持） */
     public int maxChargingUv = Integer.MIN_VALUE;
 
     /** technology 的展示文案，缺失时按"未提供" */

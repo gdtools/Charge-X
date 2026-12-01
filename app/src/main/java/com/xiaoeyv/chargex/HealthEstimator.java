@@ -13,6 +13,7 @@ package com.xiaoeyv.chargex;
  *   ② 系统容量口径 —— sysfs charge_full ÷ charge_full_design。
  *      满充容量确实低于标称时这才是真实衰减；两者相等说明节点报的是标称值，不能用。
  *   ③ 实测容量口径 —— 库仑积分推算。受电量计精度限制，通常比系统值保守。
+ *      实测可信度不足时，会和循环/温度模型做加权融合（不是把两笔损耗相加）。
  *   ④ 兜底评分 —— 100 - 循环次数惩罚 - 状态惩罚 - 高温惩罚，只能定性。
  *
  * 关键原则：宁可显示"待测"，也不给一个看起来精确的错误数字。
@@ -41,6 +42,8 @@ public final class HealthEstimator {
     public static final String SRC_SOH = "soh";
     public static final String SRC_FULL = "full";
     public static final String SRC_MEASURED = "measured";
+    /** 实测容量与循环/温度模型按可信度融合 */
+    public static final String SRC_BLENDED = "blended";
     public static final String SRC_SCORE = "score";
 
     private HealthEstimator() {
@@ -54,6 +57,12 @@ public final class HealthEstimator {
         public int capacityPct = -1;
         /** 实测容量 mAh（库仑积分）；-1 表示未知 */
         public int measuredMah = -1;
+        /** 循环/温度模型给出的参考容量 mAh；-1 表示模型不可用 */
+        public int modelMah = -1;
+        /** 实测与模型融合后的实际容量 mAh；-1 表示未融合 */
+        public int blendedMah = -1;
+        /** 实测可信度 0..1（仅 SRC_BLENDED 有意义） */
+        public float confidence;
         /** 满充容量 mAh（sysfs charge_full）；-1 表示未知 */
         public int fullMah = -1;
         /** 总容量（标称/设计）mAh；-1 表示未知 */
@@ -68,7 +77,7 @@ public final class HealthEstimator {
         public boolean capacityBased;
         /** 本次读数是否来自实测库仑积分（而不是节点直读），决定文案口径 */
         public boolean measuredBased;
-        /** 取数口径：soh / full / measured / score */
+        /** 取数口径：soh / full / measured / blended / score */
         public String source = SRC_SCORE;
 
         /** 总容量（出厂标称），-1 未知 */
@@ -78,6 +87,10 @@ public final class HealthEstimator {
 
         /** 实际容量：现在这块电池还能装多少 */
         public int actualMah() {
+            // 融合结果直接使用已经算好的 blendedMah，避免重算时又把模型丢掉
+            if (SRC_BLENDED.equals(source) && blendedMah > 0) {
+                return blendedMah;
+            }
             // SOH 直读时，用标称容量按比例反推出"现在能装多少"，供容量条绘制
             if (SRC_SOH.equals(source) && sohPct > 0 && designMah > 0) {
                 return Math.round(designMah * sohPct / 100f);
@@ -113,10 +126,30 @@ public final class HealthEstimator {
             return score >= 0;
         }
 
+        /** 返回快照，避免 UI 长期持有可变结果对象。 */
+        public Result copy() {
+            Result c = new Result();
+            c.score = score;
+            c.capacityPct = capacityPct;
+            c.measuredMah = measuredMah;
+            c.modelMah = modelMah;
+            c.blendedMah = blendedMah;
+            c.confidence = confidence;
+            c.fullMah = fullMah;
+            c.designMah = designMah;
+            c.sohPct = sohPct;
+            c.cycles = cycles;
+            c.statusCode = statusCode;
+            c.capacityBased = capacityBased;
+            c.measuredBased = measuredBased;
+            c.source = source;
+            return c;
+        }
+
         /** 是否精确到百分比的容量口径（否则是 0~100 的模糊评分） */
         public boolean percentBased() {
             return capacityBased && (SRC_SOH.equals(source) || SRC_FULL.equals(source)
-                    || SRC_MEASURED.equals(source));
+                    || SRC_MEASURED.equals(source) || SRC_BLENDED.equals(source));
         }
     }
 
@@ -128,6 +161,17 @@ public final class HealthEstimator {
 
     public static Result evaluate(int designMah, int fullMah, int measuredMah,
                                   int cycles, int statusCode, float maxTempC, int sohPct) {
+        // 旧调用不启用模型融合，保持既有测试和调用方的行为不变
+        return evaluate(designMah, fullMah, measuredMah, cycles, statusCode,
+                maxTempC, sohPct, -1f);
+    }
+
+    /**
+     * @param measuredConfidence 实测可信度 0..1；传负数表示不启用模型融合
+     */
+    public static Result evaluate(int designMah, int fullMah, int measuredMah,
+                                  int cycles, int statusCode, float maxTempC,
+                                  int sohPct, float measuredConfidence) {
         Result r = new Result();
         r.designMah = designMah > 0 ? designMah : -1;
         r.fullMah = fullMah > 0 ? fullMah : -1;
@@ -150,11 +194,35 @@ public final class HealthEstimator {
         int actual = chooseActual(designMah, fullMah, measuredMah);
         int cap = capacityPercent(r.totalMah(), actual);
         r.capacityPct = cap;
+        boolean measuredSource = actual == measuredMah && measuredMah > 0;
+
+        // 实测容量和循环/温度模型按可信度融合：
+        // final = w × measured + (1 - w) × model，w 随实测置信度增加，绝不相加。
+        if (measuredSource && measuredConfidence >= 0f) {
+            int model = modelCapacityMah(designMah, cycles, maxTempC);
+            if (model > 0) {
+                float weight = blendMeasuredWeight(measuredConfidence);
+                int blended = blendCapacity(actual, model, weight);
+                int blendedPct = capacityPercent(r.totalMah(), blended);
+                if (blendedPct >= 0) {
+                    r.modelMah = model;
+                    r.blendedMah = blended;
+                    r.confidence = clampFloat(measuredConfidence, 0f, 1f);
+                    r.capacityPct = blendedPct;
+                    r.score = blendedPct;
+                    r.capacityBased = true;
+                    r.measuredBased = true;
+                    r.source = SRC_BLENDED;
+                    return r;
+                }
+            }
+        }
+
         if (cap >= 0) {
             r.score = cap;
             r.capacityBased = true;
-            r.source = actual == measuredMah && measuredMah > 0 ? SRC_MEASURED : SRC_FULL;
-            r.measuredBased = SRC_MEASURED.equals(r.source);
+            r.source = measuredSource ? SRC_MEASURED : SRC_FULL;
+            r.measuredBased = measuredSource;
             return r;
         }
 
@@ -162,12 +230,16 @@ public final class HealthEstimator {
         int penalty = 0;
         boolean known = false;
 
-        if (r.cycles >= 0) {
+        if (r.cycles > 0) {
             known = true;
             // 行业经验值：约 500 次循环剩余 80%
             penalty += Math.min(30, Math.round(r.cycles * 0.04f));
         }
-        if (r.statusCode > 0) {
+        // HEALTH_GOOD / HEALTH_UNKNOWN 只表示“当前没有报异常”，不是容量健康的证据。
+        // 否则只要系统返回 GOOD，就会在没有任何容量/循环数据时算出 100 分。
+        if (r.statusCode > 0
+                && r.statusCode != HEALTH_GOOD
+                && r.statusCode != HEALTH_UNKNOWN) {
             known = true;
             penalty += statusPenalty(r.statusCode);
         }
@@ -180,6 +252,50 @@ public final class HealthEstimator {
         r.source = SRC_SCORE;
         r.score = clamp(100 - penalty, 0, 100);
         return r;
+    }
+
+    /**
+     * 循环次数 + 高温暴露给出的“理论容量”先验。
+     *
+     * 这不是另一笔损耗，而是对真实容量提前做一个估计，用于和实测容量加权融合。
+     * 没有循环次数、也没有超过 40°C 的高温记录时返回 -1，不凭空造模型。
+     */
+    public static int modelCapacityMah(int designMah, int cycles, float maxTempC) {
+        if (designMah <= 0) return -1;
+        boolean hasCycles = cycles > 0;
+        boolean hasHeat = !Float.isNaN(maxTempC) && maxTempC > 40f;
+        if (!hasCycles && !hasHeat) return -1;
+
+        float loss = 0f;
+        if (hasCycles) {
+            // 约 500 次循环剩余 80%，上限 30%
+            loss += Math.min(0.30f, cycles * 0.0004f);
+        }
+        if (hasHeat) {
+            loss += maxTempC > 45f ? 0.08f : 0.04f;
+        }
+        float retention = Math.max(MIN_PLAUSIBLE_RATIO, 1f - loss);
+        return Math.round(designMah * retention);
+    }
+
+    /**
+     * 实测容量在融合中的权重：0.55（几乎只靠模型）到 0.90（实测较可信）。
+     * 权重之和始终为 1，模型只作为先验，不会和实测损耗相加。
+     */
+    public static float blendMeasuredWeight(float measuredConfidence) {
+        return 0.55f + 0.35f * clampFloat(measuredConfidence, 0f, 1f);
+    }
+
+    /** 按权重融合两个容量估计；权重由 {@link #blendMeasuredWeight(float)} 给出。 */
+    public static int blendCapacity(int measuredMah, int modelMah, float measuredWeight) {
+        if (measuredMah <= 0) return modelMah;
+        if (modelMah <= 0) return measuredMah;
+        float w = clampFloat(measuredWeight, 0f, 1f);
+        return Math.round(w * measuredMah + (1f - w) * modelMah);
+    }
+
+    private static float clampFloat(float v, float lo, float hi) {
+        return v < lo ? lo : (v > hi ? hi : v);
     }
 
     /**
@@ -198,12 +314,12 @@ public final class HealthEstimator {
      * @return 实际容量 mAh；没有可信来源时返回 -1（界面显示"待测"而不是假数字）
      */
     public static int chooseActual(int designMah, int fullMah, int measuredMah) {
-        boolean hasFull = fullMah > 0;
+        boolean hasFull = isPlausibleFull(designMah, fullMah);
         boolean measuredOk = isPlausibleMeasured(designMah, measuredMah);
 
         if (hasFull && designMah > 0) {
             float ratio = fullMah / (float) designMah;
-            // 明显低于标称：这就是真实衰减，系统口径，直接用
+            // 明显低于标称但仍在物理合理区间：这就是真实衰减，系统口径，直接用
             if (ratio < 0.97f) return fullMah;
             // 高于标称 2% 以上：新电池标定略高，按"没有衰减"处理
             if (ratio > 1.02f) return designMah;
@@ -215,6 +331,18 @@ public final class HealthEstimator {
         if (hasFull) return fullMah;
         if (measuredOk) return measuredMah;
         return -1;
+    }
+
+    /**
+     * 系统满充容量是否落在物理合理区间。
+     * 之前只检查“低于标称”就采信，异常厂商节点会直接给出 23% 这种离谱结论。
+     * 与实测口径使用同一组比例边界，避免两套可信度标准。
+     */
+    public static boolean isPlausibleFull(int designMah, int fullMah) {
+        if (fullMah <= 0 || fullMah < MIN_CAPACITY_MAH || fullMah > MAX_CAPACITY_MAH) return false;
+        if (designMah <= 0) return true;
+        float ratio = fullMah / (float) designMah;
+        return ratio >= MIN_PLAUSIBLE_RATIO && ratio <= MAX_PLAUSIBLE_RATIO;
     }
 
     /**

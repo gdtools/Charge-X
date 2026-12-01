@@ -40,28 +40,39 @@ public final class HealthSession {
     private static final int WINDOW = 8;
 
     private final int[] history = new int[WINDOW];
+    /** 每次估计的质量权重：充入电荷越多、窗口越完整，权重越高 */
+    private final double[] weights = new double[WINDOW];
     private int histCount;
     private int histPos;
 
     private int anchorLevel = -1;
     private int lastLevel = -1;
     private double addedMah;
+    /** 最近一帧充电采样的墙上时钟；拔线期间不更新，重新插电时用 MAX_GAP_MS 判断旧段是否失效 */
     private long lastTs;
+    /** 对应的单调时钟；进程内积分优先用它，跨进程恢复时回退到墙上时钟 */
+    private long lastElapsedMs = -1L;
     private int lastEstimateMah = -1;
     /** 被离群判据丢掉的次数，用于判断"是误判还是电池真的变了" */
     private int rejected;
 
+    /** 兼容旧调用：没有单调时钟时退化为墙上时钟积分。 */
+    public int onSample(long ts, double ampA, int level, boolean charging) {
+        return onSample(ts, -1L, ampA, level, charging);
+    }
+
     /**
      * 喂一帧采样。
      *
-     * @param charging 本帧是否处于充电态
+     * @param ts        墙上时钟 ms（仅用于 Gap 检测与持久化恢复）
+     * @param elapsedMs 单调时钟 ms；-1 表示不可用，此时退化为墙上时钟积分
+     * @param charging  本帧是否处于充电态
      * @return 本次新产出的容量估计 mAh；没有则 -1
      */
-    public int onSample(long ts, double ampA, int level, boolean charging) {
+    public int onSample(long ts, long elapsedMs, double ampA, int level, boolean charging) {
         if (level < 0 || level > 100 || !charging
                 || Double.isNaN(ampA) || ampA <= MIN_AMP) {
-            // 充电中断：不累计，但保留锚点，允许短暂波动后继续
-            lastTs = ts;
+            // 充电中断：不累计、也不推进 lastTs。这样拔线再充会按 Gap 判断旧段是否过期。
             lastLevel = level;
             return -1;
         }
@@ -74,42 +85,71 @@ public final class HealthSession {
             anchorLevel = -1;
             addedMah = 0;
             lastTs = ts;
+            lastElapsedMs = elapsedMs > 0 ? elapsedMs : -1L;
         }
 
         // 锚点只建立在可信区间内：低于 25% 会因为电压回弹虚高，高于 90% 是恒压涓流
         if (anchorLevel < 0) {
             lastTs = ts;
+            lastElapsedMs = elapsedMs > 0 ? elapsedMs : -1L;
             if (level < ANCHOR_MIN_LEVEL || level > ANCHOR_MAX_LEVEL) return -1;
             anchorLevel = level;
             addedMah = 0;
             return -1;
         }
 
-        // 按真实时间间隔积分。断档已在上面拦掉（>60s 重新锚定），所以这里不需要截断上限，
-        // 截断会让断档期间充进去的电凭空消失，正是之前低估的来源之一。
-        long dt = ts - lastTs;
+        // 按真实时间间隔积分：进程内优先用单调时钟，重启恢复后回退到墙上时钟。
+        long dt;
+        long prevElapsed = lastElapsedMs;
+        if (elapsedMs > 0 && prevElapsed > 0 && elapsedMs < prevElapsed) {
+            prevElapsed = -1L; // 设备重启后 elapsedRealtime 归零，不能拿它算负间隔
+        }
+        if (elapsedMs > 0 && prevElapsed > 0) {
+            dt = elapsedMs - prevElapsed;
+        } else {
+            dt = ts - lastTs;
+        }
         // I(A) × t(ms) ÷ 3600 = mAh
         addedMah += ampA * dt / 3600.0;
         lastTs = ts;
+        lastElapsedMs = elapsedMs > 0 ? elapsedMs : -1L;
 
         int delta = level - anchorLevel;
         if (delta < 0) {
-            // 电量掉了：之前的区间不再可信，重新锚定
-            anchorLevel = level;
+            // 电量掉了：之前的区间不再可信。只有仍处于可信 SOC 区间才允许立即重锚，
+            // 否则会把 25% 以下的非线性段带进容量估计。
+            anchorLevel = (level >= ANCHOR_MIN_LEVEL && level <= ANCHOR_MAX_LEVEL)
+                    ? level
+                    : -1;
             addedMah = 0;
             return -1;
         }
         if (delta < MIN_LEVEL_DELTA || addedMah < MIN_ADDED_MAH) return -1;
 
         int cap = HealthEstimator.capacityFromCharge(addedMah, delta);
+        // 质量权重必须在清零前算：充入电荷越多、电量窗口越完整，这次估计越可信
+        double quality = qualityWeight(delta, addedMah);
         // 无论估计值是否可用，区间都重开，避免同一段电量被反复计入
         anchorLevel = level;
         addedMah = 0;
         if (cap < 0) return -1;
 
-        if (!accept(cap)) return -1;
+        if (!accept(cap, quality)) return -1;
         lastEstimateMah = cap;
         return cap;
+    }
+
+    /**
+     * 单次估计的可信度权重。
+     *
+     * 不是所有 20% 窗口都一样可靠：同样涨 20%，充进 80mAh 和充进 800mAh
+     * 对电量计量化误差的敏感度差一个数量级。这里用「窗口完整度 × 电荷量」
+     * 做一个保守权重，权重只影响融合时的占比，不改变单次估计值。
+     */
+    private static double qualityWeight(int delta, double addedMah) {
+        double levelFactor = Math.min(1.0, delta / (double) MIN_LEVEL_DELTA);
+        double chargeFactor = Math.min(1.0, addedMah / 300.0);
+        return Math.max(0.25, Math.min(1.0, levelFactor * chargeFactor));
     }
 
     /**
@@ -119,7 +159,7 @@ public final class HealthSession {
      * 但如果连续丢弃 3 次，说明电池状态真的变了（换电池、电量计重置），
      * 此时清空历史接受新值 —— 否则会永远卡在旧值上。
      */
-    private boolean accept(int cap) {
+    private boolean accept(int cap, double weight) {
         if (histCount >= 3) {
             int med = median();
             if (med > 0 && Math.abs(cap - med) > med * 0.30) {
@@ -129,31 +169,96 @@ public final class HealthSession {
         }
         rejected = 0;
         history[histPos] = cap;
+        weights[histPos] = Math.max(0.25, Math.min(1.0, weight));
         histPos = (histPos + 1) % WINDOW;
         if (histCount < WINDOW) histCount++;
         return true;
     }
 
     /**
-     * 稳健容量 = 截尾均值。
+     * 稳健容量 = 截尾加权均值。
      *
      * 不用中位数：样本只有 3~5 个时中位数太粗糙（会退化成"取中间那一个"）。
      * 也不用算术平均：一个离群值就足以把结果拖偏。
-     * ≥5 个样本时去掉最大最小再平均，两头都堵住。
+     * ≥5 个样本时去掉最大最小再平均，两头都堵住；剩下的按充电质量加权。
      */
     public int averageMah() {
         if (histCount == 0) return -1;
-        int[] sorted = new int[histCount];
-        System.arraycopy(history, 0, sorted, 0, histCount);
-        java.util.Arrays.sort(sorted);
-        if (histCount < 5) {
-            long sum = 0;
-            for (int v : sorted) sum += v;
-            return (int) Math.round((double) sum / histCount);
+
+        int[] caps = new int[histCount];
+        double[] ws = new double[histCount];
+        for (int i = 0; i < histCount; i++) {
+            caps[i] = history[i];
+            ws[i] = weights[i];
         }
-        long sum = 0;
-        for (int i = 1; i < histCount - 1; i++) sum += sorted[i];
-        return (int) Math.round((double) sum / (histCount - 2));
+        // 样本最多 8 个，插入排序足够，且能把权重一起搬走
+        for (int i = 1; i < histCount; i++) {
+            int cap = caps[i];
+            double w = ws[i];
+            int j = i - 1;
+            while (j >= 0 && caps[j] > cap) {
+                caps[j + 1] = caps[j];
+                ws[j + 1] = ws[j];
+                j--;
+            }
+            caps[j + 1] = cap;
+            ws[j + 1] = w;
+        }
+
+        // 仍然保留截尾：>=5 个样本去掉最大最小，只是均值改为按质量加权
+        int from = histCount >= 5 ? 1 : 0;
+        int to = histCount >= 5 ? histCount - 1 : histCount;
+        double weightedSum = 0;
+        double weightSum = 0;
+        for (int i = from; i < to; i++) {
+            weightedSum += caps[i] * ws[i];
+            weightSum += ws[i];
+        }
+        if (weightSum <= 0) return -1;
+        return (int) Math.round(weightedSum / weightSum);
+    }
+
+    /**
+     * 当前实测容量的可信度 0..1。
+     *
+     * 样本数越多、样本间越集中，置信度越高；HealthTracker 用它决定
+     * 实测容量和循环/温度模型各占多少权重，避免只有一个样本时把模型完全挤掉。
+     */
+    public float confidence() {
+        if (histCount == 0) return 0f;
+        float countFactor = Math.min(1f, histCount / 6f);
+        float spread = relativeSpread();
+        float stability;
+        if (spread <= 0.10f) {
+            stability = 1f;
+        } else if (spread >= 0.30f) {
+            stability = 0.30f;
+        } else {
+            stability = 1f - (spread - 0.10f) / 0.20f * 0.70f;
+        }
+        return Math.max(0f, Math.min(1f, countFactor * stability));
+    }
+
+    /** 加权变异系数（标准差 / 均值），用于衡量多次估计是否稳定 */
+    private float relativeSpread() {
+        if (histCount < 2) return 0f;
+        double weightSum = 0;
+        double mean = 0;
+        for (int i = 0; i < histCount; i++) {
+            weightSum += weights[i];
+            mean += weights[i] * history[i];
+        }
+        if (weightSum <= 0) return 1f;
+        mean /= weightSum;
+        if (mean <= 0) return 1f;
+
+        double variance = 0;
+        for (int i = 0; i < histCount; i++) {
+            double d = history[i] - mean;
+            variance += weights[i] * d * d;
+        }
+        variance /= weightSum;
+        return (float) (Math.sqrt(variance) / mean);
     }
 
     private int median() {
@@ -169,6 +274,7 @@ public final class HealthSession {
         histPos = 0;
         rejected = 0;
         java.util.Arrays.fill(history, 0);
+        java.util.Arrays.fill(weights, 0);
     }
 
     public int lastEstimateMah() {
@@ -194,6 +300,7 @@ public final class HealthSession {
         lastLevel = -1;
         addedMah = 0;
         lastTs = 0L;
+        lastElapsedMs = -1L;
         clearHistory();
         lastEstimateMah = -1;
     }
@@ -204,32 +311,76 @@ public final class HealthSession {
         return anchorLevel;
     }
 
-    public void restore(int anchorLevel, double addedMah, long lastTs,
-                        int estimateCount, double estimateSum, int lastEstimateMah) {
-        this.anchorLevel = anchorLevel;
-        this.addedMah = addedMah;
-        this.lastTs = lastTs;
-        this.lastEstimateMah = lastEstimateMah;
-        // 旧版本存的是"次数 + 总和"，无法还原成样本序列。
-        // 用总和反推一个均值填进窗口，保证老用户升级后不至于从头再来。
-        clearHistory();
-        if (estimateCount > 0 && estimateSum > 0) {
-            int avg = (int) Math.round(estimateSum / estimateCount);
-            if (avg >= HealthEstimator.MIN_CAPACITY_MAH
-                    && avg <= HealthEstimator.MAX_CAPACITY_MAH) {
-                history[0] = avg;
-                histPos = 1;
-                histCount = 1;
-            }
-        }
-    }
-
     public long lastTs() {
         return lastTs;
     }
 
+    /** 单调时钟不跨进程恢复，重启后始终从 -1 开始，内部自动回退到墙上时钟。 */
+    public long lastElapsedMs() {
+        return lastElapsedMs;
+    }
+
     public double addedMah() {
         return addedMah;
+    }
+
+    public int historyCount() {
+        return histCount;
+    }
+
+    /** 按写入顺序返回容量样本副本，供持久化。 */
+    public int[] historyValues() {
+        int[] out = new int[histCount];
+        System.arraycopy(history, 0, out, 0, histCount);
+        return out;
+    }
+
+    /** 与 {@link #historyValues()} 一一对应的质量权重副本。 */
+    public double[] historyWeights() {
+        double[] out = new double[histCount];
+        System.arraycopy(weights, 0, out, 0, histCount);
+        return out;
+    }
+
+    /** 新格式：保存完整样本序列与权重，重启后置信度/截尾均值不失真。 */
+    public void restoreWithSamples(int anchorLevel, double addedMah, long lastTs,
+                                   int[] values, double[] weights, int lastEstimateMah) {
+        this.anchorLevel = (anchorLevel >= ANCHOR_MIN_LEVEL && anchorLevel <= ANCHOR_MAX_LEVEL)
+                ? anchorLevel
+                : -1;
+        this.addedMah = addedMah;
+        this.lastTs = lastTs;
+        this.lastElapsedMs = -1L;
+        this.lastEstimateMah = lastEstimateMah;
+        clearHistory();
+        if (values == null || weights == null) return;
+        int n = Math.min(Math.min(values.length, weights.length), WINDOW);
+        for (int i = 0; i < n; i++) {
+            int v = values[i];
+            double w = weights[i];
+            if (v < HealthEstimator.MIN_CAPACITY_MAH || v > HealthEstimator.MAX_CAPACITY_MAH) continue;
+            if (!(w > 0d)) continue;
+            history[histCount] = v;
+            this.weights[histCount] = Math.max(0.25d, Math.min(1d, w));
+            histCount++;
+        }
+        histPos = histCount % WINDOW;
+    }
+
+    /** 兼容旧格式：只有“次数 + 总和”时反推出一个合成样本。 */
+    public void restore(int anchorLevel, double addedMah, long lastTs,
+                        int estimateCount, double estimateSum, int lastEstimateMah) {
+        int[] values = null;
+        double[] weights = null;
+        if (estimateCount > 0 && estimateSum > 0) {
+            int avg = (int) Math.round(estimateSum / estimateCount);
+            if (avg >= HealthEstimator.MIN_CAPACITY_MAH
+                    && avg <= HealthEstimator.MAX_CAPACITY_MAH) {
+                values = new int[]{avg};
+                weights = new double[]{1.0};
+            }
+        }
+        restoreWithSamples(anchorLevel, addedMah, lastTs, values, weights, lastEstimateMah);
     }
 
     /** 兼容旧接口：现在没有"总和"，返回 均值 × 样本数 */
