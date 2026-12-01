@@ -71,15 +71,4 @@ dependencies {
     testImplementation 'junit:junit:4.13.2'
 }
 
-// CI 发布必须使用稳定签名；本地仍可用 debug key 直接安装临时包。
-tasks.register('checkReleaseSigning') {
-    doLast {
-        if (System.getenv('CI') == 'true' && !hasReleaseSigning) {
-            throw new GradleException('CI release build requires RELEASE_STORE_FILE / RELEASE_KEYSTORE_BASE64')
-        }
-    }
-}
-
-tasks.matching { it.name == 'assembleRelease' }.configureEach {
-    dependsOn 'checkReleaseSigning'
-}
+// 普通 CI 构建可用 debug key 验证；Tag 发布的稳定签名校验由 .github/workflows/android.yml 负责。
