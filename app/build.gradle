@@ -2,10 +2,17 @@ plugins {
     id 'com.android.application'
 }
 
-// 有稳定 release keystore 时优先使用；没有则退回 debug key（仅适合本地/临时安装）。
-// CI 通过 GitHub Secrets 注入这些环境变量，避免每次发布生成不同证书。
+// CI 通过 GitHub Secrets 注入环境变量；本地从根目录 keystore.properties 读取同一把 key。
+// 两者都没有时才退回 debug key（仅适合临时安装）。
 def releaseStore = System.getenv("RELEASE_STORE_FILE")
-def hasReleaseSigning = releaseStore != null && !releaseStore.trim().isEmpty()
+def envSigning = releaseStore != null && !releaseStore.trim().isEmpty()
+def keystoreProps = new java.util.Properties()
+def keystorePropsFile = rootProject.file("keystore.properties")
+if (keystorePropsFile.exists()) {
+    keystorePropsFile.withInputStream { keystoreProps.load(it) }
+}
+def localStore = keystoreProps.getProperty("storeFile")
+def hasReleaseSigning = envSigning || (localStore != null && !localStore.trim().isEmpty())
 
 android {
     namespace 'com.xiaoeyv.chargex'
@@ -17,18 +24,23 @@ android {
         targetSdk 34
         // 语义化版本：major * 10000 + minor * 100 + patch
         // 每次更新必须递增，versionCode 与 versionName 对应
-        versionCode 10105
-        versionName "1.1.5"
+        versionCode 10106
+        versionName "1.1.6"
         resourceConfigurations += ['zh']
     }
 
     signingConfigs {
         release {
-            if (hasReleaseSigning) {
+            if (envSigning) {
                 storeFile file(releaseStore)
                 storePassword System.getenv("RELEASE_STORE_PASSWORD")
                 keyAlias System.getenv("RELEASE_KEY_ALIAS")
                 keyPassword System.getenv("RELEASE_KEY_PASSWORD")
+            } else if (localStore != null && !localStore.trim().isEmpty()) {
+                storeFile rootProject.file(localStore)
+                storePassword keystoreProps.getProperty("storePassword")
+                keyAlias keystoreProps.getProperty("keyAlias")
+                keyPassword keystoreProps.getProperty("keyPassword")
             }
         }
     }
@@ -44,7 +56,7 @@ android {
             minifyEnabled true
             shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            // 有稳定 keystore 用它；没有才退回 debug key（版本间不可覆盖升级）
+            // 优先稳定 keystore；没有才退回 debug key（版本间不可覆盖升级）
             signingConfig hasReleaseSigning ? signingConfigs.release : signingConfigs.debug
         }
     }
