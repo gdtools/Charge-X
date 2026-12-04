@@ -29,12 +29,16 @@ public final class PowerMath {
 
     /**
      * sysfs voltage_now -> mV。
-     * 绝大多数内核是 µV（4200000），少数是 mV（4200）。
+     * 绝大多数内核是 µV（4200000），少数是 mV（4200）；
+     * 串联双电芯或高压节点可能到 6000–12000mV，不能按单电芯上限一刀切。
      */
     public static long sysfsVoltageToMv(long raw) {
         if (raw <= 0) return -1L;
-        if (raw > 100_000L) return Math.round(raw / 1000.0);        // µV
-        if (raw >= 2_000L && raw <= 6_000L) return raw;             // 已是 mV
+        if (raw > 50_000L) {
+            long mv = Math.round(raw / 1000.0);                     // µV
+            return isPlausibleBatteryMv(mv) ? mv : -1L;
+        }
+        if (raw >= 2_000L && raw <= 12_000L) return raw;            // 已是 mV
         return -1L;
     }
 
@@ -53,11 +57,57 @@ public final class PowerMath {
      * @return 1 = sysfs 是 µA；1000 = sysfs 是 mA；0 = 无法判断（保持上一次倍率）
      */
     public static int detectCurrentScale(int officialUa, long sysfsRaw) {
-        if (isInvalid(officialUa) || officialUa == 0 || sysfsRaw == 0) return 0;
-        double ratio = Math.abs((double) officialUa / (double) sysfsRaw);
+        if (isInvalid(officialUa)) return 0;
+        return detectCurrentScale((long) officialUa, sysfsRaw);
+    }
+
+    /** 以已知 µA 值为基准，判断 raw 是 µA 还是 mA。 */
+    public static int detectCurrentScale(long referenceUa, long raw) {
+        if (referenceUa == 0L || referenceUa == Long.MIN_VALUE
+                || referenceUa == Integer.MIN_VALUE || raw == 0L) return 0;
+        double ratio = Math.abs((double) referenceUa / (double) raw);
         if (ratio > 200 && ratio < 5000) return 1000;
         if (ratio > 0.2 && ratio < 5) return 1;
         return 0;
+    }
+
+    /**
+     * OPPO / 一加 / realme 的 BatteryManager.CURRENT_NOW 实测返回 mA，
+     * 与 AOSP 约定的 µA 不一致；同一品牌不同平台仍可能变化，
+     * 所以只在数值落在 mA 量级时先按 mA 解释，后续用电荷计校准。
+     */
+    public static boolean isOplusFamily(String manufacturer, String brand) {
+        return containsIgnoreCase(manufacturer, "oppo")
+                || containsIgnoreCase(manufacturer, "oneplus")
+                || containsIgnoreCase(manufacturer, "realme")
+                || containsIgnoreCase(brand, "oppo")
+                || containsIgnoreCase(brand, "oneplus")
+                || containsIgnoreCase(brand, "realme");
+    }
+
+    /**
+     * 没有基准值时，用幅度做保守判断：正常手机电流不会到 100A，
+     * 因此 100000 以下按 mA 解释只对 OPPO 系启用；其他品牌保持 µA。
+     * @return 1 = µA；1000 = mA；0 = 原始值无效
+     */
+    public static int inferCurrentScale(int raw, boolean oplusFamily) {
+        if (raw == 0 || raw == Integer.MIN_VALUE) return 0;
+        long abs = Math.abs((long) raw);
+        if (abs >= 100_000L) return 1;
+        return oplusFamily ? 1000 : 1;
+    }
+
+    /**
+     * 电池电压合理范围。下限留到 2V，覆盖低压保护/关机边缘；
+     * 上限留到 12V，覆盖串联双电芯和高压直充节点，而不是只按单电芯 5V 封顶。
+     * 仍然能拦掉 ColorOS 的 EXTRA_VOLTAGE=4 这类垃圾值。
+     */
+    public static boolean isPlausibleBatteryMv(long mv) {
+        return mv >= 2_000L && mv <= 12_000L;
+    }
+
+    private static boolean containsIgnoreCase(String value, String needle) {
+        return value != null && value.toLowerCase(Locale.US).contains(needle);
     }
 
     /**

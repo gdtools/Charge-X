@@ -1,6 +1,7 @@
 package com.xiaoeyv.chargex;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
@@ -63,9 +64,13 @@ public class PowerMathTest {
     public void sysfsVoltageUnitHeuristics() {
         assertEquals(4200, PowerMath.sysfsVoltageToMv(4_200_000L)); // µV
         assertEquals(4200, PowerMath.sysfsVoltageToMv(4200L));      // mV
+        assertEquals(2800, PowerMath.sysfsVoltageToMv(2800L));      // 低压边缘
+        assertEquals(7400, PowerMath.sysfsVoltageToMv(7400L));      // 串联双电芯 mV
+        assertEquals(9000, PowerMath.sysfsVoltageToMv(9_000_000L)); // 串联双电芯 µV
         assertEquals(-1, PowerMath.sysfsVoltageToMv(0));
         assertEquals(-1, PowerMath.sysfsVoltageToMv(999L));
         assertEquals(-1, PowerMath.sysfsVoltageToMv(-5L));
+        assertEquals(-1, PowerMath.sysfsVoltageToMv(12_500L));
     }
 
     @Test
@@ -87,6 +92,44 @@ public class PowerMathTest {
         assertEquals(0, PowerMath.detectCurrentScale(Integer.MIN_VALUE, -450));
         assertEquals(0, PowerMath.detectCurrentScale(0, -450));
         assertEquals(0, PowerMath.detectCurrentScale(-1_500_000, 0));
+    }
+
+    @Test
+    public void oplusCurrentIsRecognizedAsMilliamp() {
+        assertTrue(PowerMath.isOplusFamily("OnePlus", "OnePlus"));
+        assertTrue(PowerMath.isOplusFamily("OPPO", "OPPO"));
+        assertTrue(PowerMath.isOplusFamily("realme", "realme"));
+        assertFalse(PowerMath.isOplusFamily("Xiaomi", "Redmi"));
+
+        // ColorOS 实测 CURRENT_NOW=-1318，表示充电 1.318A
+        assertEquals(1000, PowerMath.inferCurrentScale(-1318, true));
+        // 已经是 µA 的大数值不能再乘 1000
+        assertEquals(1, PowerMath.inferCurrentScale(-1_318_000, true));
+        assertEquals(1, PowerMath.inferCurrentScale(1_500_000, true));
+        // 非 OPPO 系保持 AOSP 的 µA 约定
+        assertEquals(1, PowerMath.inferCurrentScale(-1318, false));
+        assertEquals(0, PowerMath.inferCurrentScale(0, true));
+    }
+
+    @Test
+    public void currentScaleFromLongReference() {
+        assertEquals(1000, PowerMath.detectCurrentScale(1_318_000L, 1318L));
+        assertEquals(1, PowerMath.detectCurrentScale(1_318_000L, 1_318_000L));
+        // 电荷计和电流符号可能相反，单位判断只看绝对值
+        assertEquals(1000, PowerMath.detectCurrentScale(-1_318_000L, 1318L));
+        assertEquals(1000, PowerMath.detectCurrentScale(1_318_000L, -1318L));
+        assertEquals(0, PowerMath.detectCurrentScale(Long.MIN_VALUE, 1318L));
+    }
+
+    @Test
+    public void batteryVoltageMustBePlausible() {
+        assertTrue(PowerMath.isPlausibleBatteryMv(2_800));  // 低压边缘
+        assertTrue(PowerMath.isPlausibleBatteryMv(4_200));  // 单电芯
+        assertTrue(PowerMath.isPlausibleBatteryMv(7_400));  // 串联双电芯
+        assertTrue(PowerMath.isPlausibleBatteryMv(12_000)); // 高压上限
+        assertFalse(PowerMath.isPlausibleBatteryMv(4));     // ColorOS 垃圾值
+        assertFalse(PowerMath.isPlausibleBatteryMv(0));
+        assertFalse(PowerMath.isPlausibleBatteryMv(12_500));
     }
 
     @Test

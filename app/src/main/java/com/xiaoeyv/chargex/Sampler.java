@@ -2,6 +2,7 @@ package com.xiaoeyv.chargex;
 
 import android.content.Context;
 import android.content.Intent;
+import android.os.Build;
 import android.os.SystemClock;
 
 import com.xiaoeyv.chargex.state.DeviceInfoProbe;
@@ -24,9 +25,22 @@ public final class Sampler {
      * 也不能默认按 µA 解释 mA 节点（会静默缩小 1000 倍）。
      */
     private boolean currentUnitKnown;
-    /** 电荷计校准现场：µAh + 单调时钟，用于在官方电流缺失时反推电流 */
-    private long lastChargeUah = Long.MIN_VALUE;
-    private long lastChargeMono;
+    /** 官方 CURRENT_NOW 的单位倍率：AOSP 是 µA，OPPO 系实测是 mA */
+    private int officialCurrentScale = 1;
+    private boolean officialUnitCalibrated;
+    private final boolean oplusFamily;
+    /** 约 20 秒电荷计窗口，过滤单次抖动和拔插瞬态 */
+    private static final int CAL_WINDOW = 20;
+    private final long[] calChargeUah = new long[CAL_WINDOW];
+    private final long[] calMono = new long[CAL_WINDOW];
+    private int calSize;
+    private int calNext;
+    private int calPlugged = Integer.MIN_VALUE;
+    private long calSuppressUntil;
+    private int officialScaleCandidate;
+    private int officialScaleVotes;
+    private int sysfsScaleCandidate;
+    private int sysfsScaleVotes;
     private int tick;
 
     /** 电池健康用的静态信息，只在构造时读一次（这些节点不会每秒变化） */
@@ -41,6 +55,7 @@ public final class Sampler {
         this.app = ctx.getApplicationContext();
         this.bat = new BatterySource(app);
         this.sysfs = SysfsSource.detect();
+        this.oplusFamily = PowerMath.isOplusFamily(Build.MANUFACTURER, Build.BRAND);
         if (initial != null) {
             designMah = initial.designMah;
             fullMah = initial.fullMah;
@@ -82,39 +97,120 @@ public final class Sampler {
         return sysfs == null ? "-" : sysfs.path();
     }
 
+    private void resetChargeCalibration() {
+        calSize = 0;
+        calNext = 0;
+    }
+
     /**
-     * 官方 CURRENT_NOW 不可用时，用 CHARGE_COUNTER 的增量反推电流：
+     * 用约 20 秒滑动窗口估计电流：
      * ΔµAh × 3_600_000 / Δms = µA。
-     * 至少要跨 10 秒、电流至少 10mA，避免读数分辨率和瞬时抖动导致误判。
+     *
+     * 拔插后 5 秒内不采样，过滤充电器切换的瞬态；单次电荷计跳变超过
+     * 设计容量 10% 时直接重建窗口，避免把电量计归零/跳变当成真实电流。
+     *
+     * @return µA；样本不足、窗口跨度过大或数据跳变时返回 Long.MIN_VALUE
      */
-    private void calibrateWithChargeCounter(long rawCurrent, long mono) {
+    private long inferCurrentFromChargeCounter(long mono, int plugged) {
+        if (plugged != calPlugged) {
+            calPlugged = plugged;
+            resetChargeCalibration();
+            calSuppressUntil = mono + 5_000L;
+            officialScaleCandidate = 0;
+            officialScaleVotes = 0;
+            sysfsScaleCandidate = 0;
+            sysfsScaleVotes = 0;
+            return Long.MIN_VALUE;
+        }
+        if (mono < calSuppressUntil) return Long.MIN_VALUE;
+
         int chargeUahInt = bat.chargeCounterUah();
         if (PowerMath.isInvalid(chargeUahInt) || chargeUahInt <= 0) {
-            lastChargeUah = Long.MIN_VALUE;
-            lastChargeMono = 0;
-            return;
+            resetChargeCalibration();
+            return Long.MIN_VALUE;
         }
         long chargeUah = chargeUahInt;
-        if (lastChargeUah == Long.MIN_VALUE || lastChargeMono <= 0) {
-            lastChargeUah = chargeUah;
-            lastChargeMono = mono;
-            return;
-        }
 
-        long dt = mono - lastChargeMono;
-        if (dt < 10_000L) return;
-
-        double inferredUa = (chargeUah - lastChargeUah) * 3_600_000.0 / dt;
-        if (Math.abs(inferredUa) >= 10_000
-                && Math.abs(inferredUa) < Integer.MAX_VALUE) {
-            int s = PowerMath.detectCurrentScale((int) Math.round(inferredUa), rawCurrent);
-            if (s != 0) {
-                currentScale = s;
-                currentUnitKnown = true;
+        if (calSize > 0) {
+            int prev = (calNext - 1 + CAL_WINDOW) % CAL_WINDOW;
+            long dq = chargeUah - calChargeUah[prev];
+            long maxJump = designMah > 0 ? designMah * 1_000L / 10L : 500_000L;
+            if (Math.abs(dq) > maxJump) {
+                resetChargeCalibration();
+                return Long.MIN_VALUE;
             }
         }
-        lastChargeUah = chargeUah;
-        lastChargeMono = mono;
+
+        calChargeUah[calNext] = chargeUah;
+        calMono[calNext] = mono;
+        calNext = (calNext + 1) % CAL_WINDOW;
+        if (calSize < CAL_WINDOW) calSize++;
+
+        if (calSize < 2) return Long.MIN_VALUE;
+        int oldest = (calNext - calSize + CAL_WINDOW) % CAL_WINDOW;
+        long dt = mono - calMono[oldest];
+        if (dt < 10_000L) return Long.MIN_VALUE;
+        if (dt > 45_000L) {
+            resetChargeCalibration();
+            return Long.MIN_VALUE;
+        }
+
+        double inferredUa = (chargeUah - calChargeUah[oldest]) * 3_600_000.0 / dt;
+        if (Math.abs(inferredUa) < 10_000
+                || Math.abs(inferredUa) >= Integer.MAX_VALUE) {
+            return Long.MIN_VALUE;
+        }
+        return Math.round(inferredUa);
+    }
+
+    /**
+     * 品牌/幅度只在尚未校准时做默认；电荷计共识会覆盖它。
+     * 30A 是“单位误判放大成几十万 mA”的防呆上限，不代表正常持续电流。
+     */
+    private long scaleOfficialCurrent(int raw) {
+        if (!officialUnitCalibrated) {
+            int scale = PowerMath.inferCurrentScale(raw, oplusFamily);
+            if (scale != 0) officialCurrentScale = scale;
+        }
+        long scaled = raw * (long) officialCurrentScale;
+        if (Math.abs(scaled) > 30_000_000L) {
+            officialCurrentScale = 1;
+            officialUnitCalibrated = true;
+            return raw;
+        }
+        return scaled;
+    }
+
+    /** 电荷计窗口连续两次给出同一倍率才生效，单次尖峰不覆盖当前单位。 */
+    private void calibrateOfficialCurrent(long inferredUa, int raw) {
+        int s = PowerMath.detectCurrentScale(inferredUa, raw);
+        if (s == 0) return;
+        if (s == officialScaleCandidate) {
+            officialScaleVotes++;
+        } else {
+            officialScaleCandidate = s;
+            officialScaleVotes = 1;
+        }
+        if (officialScaleVotes >= 2) {
+            officialCurrentScale = s;
+            officialUnitCalibrated = true;
+        }
+    }
+
+    /** sysfs 电流同样用连续两次共识校准，品牌默认值可被纠正。 */
+    private void calibrateSysfsCurrent(long inferredUa, long raw) {
+        int s = PowerMath.detectCurrentScale(inferredUa, raw);
+        if (s == 0) return;
+        if (s == sysfsScaleCandidate) {
+            sysfsScaleVotes++;
+        } else {
+            sysfsScaleCandidate = s;
+            sysfsScaleVotes = 1;
+        }
+        if (sysfsScaleVotes >= 2) {
+            currentScale = s;
+            currentUnitKnown = true;
+        }
     }
 
     public Reading sample() {
@@ -123,12 +219,23 @@ public final class Sampler {
         // 粘性广播由系统广播驱动；这里兜底定期刷新，防止个别机型不回调
         if ((tick++ % 5) == 0) bat.refresh(app);
 
+        int plugged = bat.plugged();
         int status = bat.status();
         long mv = bat.voltageMv();
+        if (!PowerMath.isPlausibleBatteryMv(mv)) mv = -1;
         long tenths = bat.tempTenths();
-        int curUaInt = bat.currentNowUa();
-        boolean officialValid = !PowerMath.isInvalid(curUaInt) && curUaInt != 0;
-        long curUa = officialValid ? curUaInt : Long.MIN_VALUE;
+        int curRaw = bat.currentNowUa();
+        if (PowerMath.isInvalid(curRaw) || curRaw == 0) {
+            int avg = bat.currentAverageUa();
+            if (!PowerMath.isInvalid(avg)) curRaw = avg;
+        }
+        boolean officialValid = !PowerMath.isInvalid(curRaw) && curRaw != 0;
+        long inferredUa = inferCurrentFromChargeCounter(mono, plugged);
+        if (officialValid && inferredUa != Long.MIN_VALUE) {
+            calibrateOfficialCurrent(inferredUa, curRaw);
+        }
+        long officialUa = officialValid ? scaleOfficialCurrent(curRaw) : Long.MIN_VALUE;
+        long curUa = officialUa;
         boolean usedSysfs = false;
 
         if (sysfs != null) {
@@ -143,16 +250,20 @@ public final class Sampler {
                 usedSysfs = true;
             }
             long c = sysfs.readLong(SysfsSource.NODE_CURRENT);
+            if (c == 0L || c == Long.MIN_VALUE) {
+                long avg = sysfs.readLong(SysfsSource.NODE_CURRENT_AVG);
+                if (avg != 0L && avg != Long.MIN_VALUE) c = avg;
+            }
             if (c != Long.MIN_VALUE) {
                 usedSysfs = true;
                 if (c != 0) {
-                    int s = PowerMath.detectCurrentScale(curUaInt, c);
+                    if (inferredUa != Long.MIN_VALUE) {
+                        calibrateSysfsCurrent(inferredUa, c);
+                    }
+                    int s = PowerMath.detectCurrentScale(officialUa, c);
                     if (s != 0) {
                         currentScale = s;
                         currentUnitKnown = true;
-                    } else if (!currentUnitKnown) {
-                        // 官方值不可用时，用电荷计增量做一次慢校准
-                        calibrateWithChargeCounter(c, mono);
                     }
                     if (currentUnitKnown) {
                         curUa = c * currentScale;
@@ -165,6 +276,12 @@ public final class Sampler {
             }
         }
 
+        // 官方和 sysfs 都不可用时，充电状态下用电荷计窗口兜底
+        if (curUa == Long.MIN_VALUE && inferredUa != Long.MIN_VALUE
+                && status == PowerMath.STATUS_CHARGING) {
+            curUa = Math.abs(inferredUa);
+        }
+
         // 合理性校验：手机任何时刻功率都不会超过 300W，超了说明 sysfs 单位是 mA
         if (curUa != Long.MIN_VALUE && mv > 0 && currentScale == 1 && currentUnitKnown) {
             double w = Math.abs(PowerMath.watt(mv, curUa));
@@ -174,7 +291,6 @@ public final class Sampler {
             }
         }
 
-        int plugged = bat.plugged();
         long normUa = curUa == Long.MIN_VALUE
                 ? Long.MIN_VALUE
                 : PowerMath.normalizeCurrentUa(curUa, status, false);

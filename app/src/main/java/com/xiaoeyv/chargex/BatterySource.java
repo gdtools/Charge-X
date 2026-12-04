@@ -83,6 +83,16 @@ public final class BatterySource {
         }
     }
 
+    /** µA，部分机型 CURRENT_NOW 恒为 0 时用它兜底；无效 Integer.MIN_VALUE */
+    public int currentAverageUa() {
+        if (bm == null) return Integer.MIN_VALUE;
+        try {
+            return bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_AVERAGE);
+        } catch (Exception e) {
+            return Integer.MIN_VALUE;
+        }
+    }
+
     /** µAh，无效 Integer.MIN_VALUE */
     public int chargeCounterUah() {
         if (bm == null) return Integer.MIN_VALUE;
