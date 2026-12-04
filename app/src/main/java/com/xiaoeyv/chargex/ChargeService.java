@@ -22,6 +22,7 @@ import com.xiaoeyv.chargex.policy.ChargeStatePolicy;
 import com.xiaoeyv.chargex.state.AppContainer;
 import com.xiaoeyv.chargex.state.ChargeRepository;
 import com.xiaoeyv.chargex.state.DeviceInfoProbe;
+import com.xiaoeyv.chargex.widget.ChargeWidgetUpdater;
 
 /**
  * 前台服务：1 秒一次采样，锁屏/切后台不断。通知栏同步显示实时读数。
@@ -81,6 +82,7 @@ public class ChargeService extends Service {
         container.health().onSample(snap.timeMs, snap.elapsedMs, snap.amp, snap.level,
                 ChargeStatePolicy.isCharging(snap.status), snap.health, snap.tempC);
         updateNotification(snap);
+        ChargeWidgetUpdater.onSample(this, snap, repository.isRunning());
     }
 
     @Override
@@ -147,6 +149,7 @@ public class ChargeService extends Service {
         // 首帧还没有读数，先给个"等待"文案，避免通知栏闪现 0.000V
         startForeground(NOTIF_ID, buildNotification(null));
         repository.setRunning(true);
+        ChargeWidgetUpdater.onRunning(this, repository.latest(), true);
         Sampler s = sampler;
         if (s != null) {
             repository.setSource(s.sysfsAvailable() ? "sysfs" : "BatteryManager");
@@ -171,6 +174,7 @@ public class ChargeService extends Service {
             sampleThread = null;
         }
         repository.setRunning(false);
+        ChargeWidgetUpdater.onRunning(this, repository.latest(), false);
         if (batteryReceiver != null) {
             try {
                 unregisterReceiver(batteryReceiver);

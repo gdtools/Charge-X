@@ -3,7 +3,7 @@
 ### ✨ 实时读取充电电压、电流、温度，自动算功率，估算电池健康，并把采样记录导出成 CSV 的原生 Android 工具 📊
 
 ![Platform](https://img.shields.io/badge/Android-7.0%2B-3DDC84?logo=android&logoColor=white)
-![Version](https://img.shields.io/badge/version-1.1.2-blue)
+![Version](https://img.shields.io/badge/version-1.1.5-blue)
 ![APK](https://img.shields.io/badge/APK-44%20KB-informational)
 ![Dependencies](https://img.shields.io/badge/dependencies-0-orange)
 ![License](https://img.shields.io/badge/license-MIT-green)
@@ -51,7 +51,8 @@
 | 容量可视化 | 一条容量条同时表达标称容量、现在可用、老化损失，测量过程中兼作进度条 |
 | 数据导出 | UTF-8 BOM 的 CSV 直接进 `Downloads`（API 29+ 免权限），Excel 打开不乱码 |
 | 后台记录 | 前台服务 + WakeLock，切后台、锁屏照样采，通知栏常驻实时读数 |
-| 体量 | 零依赖、无网络权限、21 个源文件、44 KB 安装包、内存常驻约 300 KB |
+| 桌面小组件 | 2×2 起步的实时读数卡片，点击回 App；5 秒刷新、30 秒持久化，不额外申请权限 |
+| 体量 | 零依赖、无网络权限、24 个源文件、约 50 KB 安装包、内存常驻约 300 KB |
 
 ## 项目简介 / About
 
@@ -81,7 +82,7 @@ Charge-X 是用**纯 Java + 原生 View** 写的电池状态监视器，定位�
 ### 🔌 实时读数
 
 - 双通道采集：sysfs 单节点直读（秒级）优先，读不到自动退回 `BatteryManager` 官方 API
-- 单位启发式识别：电压 >100000 判 µV、2000~6000 判 mV；温度 >1500 判 m°C；电流用官方 µA 值比值自动校准 µA/mA
+- 单位启发式识别：电压 >50000 判 µV、2000~12000 判 mV（兼容串联/高压节点）；温度 >1500 判 m°C；电流用官方 µA 值比值自动校准 µA/mA
 - 电流符号归一：不管各机型 `current_now` 的正负约定多混乱，统一成「充电为正、放电为负」
 - 二次纠错：算出来的功率超过 300 W 必然单位错了，回退重算
 - 语义化文案：功率 → `超级快充 / 正在快充 / 正在充电 / 未在充电`，电流为负 → `正在放电`
@@ -140,6 +141,14 @@ Charge-X 是用**纯 Java + 原生 View** 写的电池状态监视器，定位�
 - WakeLock 加超时保护，避免异常退出后锁死
 - 环形缓冲用 `long[] / float[]` 基本类型数组，14400 点（约 4 小时）常驻约 300 KB，
   每秒复用同一个对象，不产生垃圾
+
+### 🏠 桌面小组件
+
+- 默认按 2×2 目标单元格放置，支持横向/纵向拉伸；显示功率、电压、电流、电量、温度与充放电状态
+- 拉伸后自动切换紧凑/填充布局，不会再出现下半截空白
+- 采样服务在跑时每 5 秒刷新一次；系统兜底刷新 30 分钟一次，不额外申请权限
+- 最近一帧每 30 秒写入本机 `SharedPreferences`，桌面进程被回收后也能恢复上次读数
+- 点击小组件直接打开 App
 
 ## 数据来源 / Data Sources
 
@@ -221,7 +230,7 @@ Android 没有「健康度 89%」这种公开 API，`EXTRA_HEALTH` 只给良好 
 
 ## 快速体验 / Getting Started
 
-1. 到 [Releases](../../releases) 下载 `Charge-X-1.1.2.apk`
+1. 到 [Releases](../../releases) 下载 `Charge-X-1.1.5.apk`
 2. 传到手机点击安装（首次需允许「安装未知来源应用」）
 3. 打开 App，授予通知权限（用于常驻采样通知）
 4. 插上充电器，界面自动开始记录
@@ -260,11 +269,11 @@ echo "sdk.dir=/path/to/Android/Sdk" > local.properties
 打 tag 时额外自动发布（Tag 必须等于 `versionName`）：
 
 ```bash
-git tag v1.1.2
-git push origin v1.1.2
+git tag v1.1.5
+git push origin v1.1.5
 ```
 
-Release 页面会附上 `Charge-X-v1.1.2.apk` 和自动生成的变更说明。
+Release 页面会附上 `Charge-X-v1.1.5.apk` 和自动生成的变更说明。
 
 未配置 `RELEASE_KEYSTORE_BASE64` 等 Secrets 时，Tag 构建会回退到 debug 签名；
 配置后会使用稳定签名。两种方式都会由 CI 构建 APK 并上传到对应 Release。

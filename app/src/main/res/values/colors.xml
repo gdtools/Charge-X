@@ -17,4 +17,6 @@
     <!-- 语义色 -->
     <color name="energy">#0E9F6E</color>
     <color name="energy_text">#07734F</color>
+    <color name="warn">#D98514</color>
+    <color name="warn_text">#A56410</color>
 </resources>

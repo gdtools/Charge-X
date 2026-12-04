@@ -4,4 +4,6 @@
     <string name="channel_name">采样服务</string>
     <string name="channel_desc">持续记录电压、电流、温度与功率</string>
     <string name="notif_waiting">正在读取电池数据…</string>
+    <string name="widget_name">Charge-X 实时读数</string>
+    <string name="widget_desc">桌面显示功率、电压、电流、电量与温度</string>
 </resources>
