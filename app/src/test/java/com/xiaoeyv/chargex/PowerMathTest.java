@@ -127,9 +127,64 @@ public class PowerMathTest {
         assertTrue(PowerMath.isPlausibleBatteryMv(4_200));  // 单电芯
         assertTrue(PowerMath.isPlausibleBatteryMv(7_400));  // 串联双电芯
         assertTrue(PowerMath.isPlausibleBatteryMv(12_000)); // 高压上限
-        assertFalse(PowerMath.isPlausibleBatteryMv(4));     // ColorOS 垃圾值
+        assertFalse(PowerMath.isPlausibleBatteryMv(4));     // 区间校验不做单位换算
         assertFalse(PowerMath.isPlausibleBatteryMv(0));
         assertFalse(PowerMath.isPlausibleBatteryMv(12_500));
+    }
+
+    @Test
+    public void sanitizeVoltageFixesVoltsAndRejectsGarbage() {
+        // 正常 mV 直接通过
+        PowerMath.VoltageSample mv = PowerMath.sanitizeVoltage(4_200L);
+        assertTrue(mv.isValid());
+        assertEquals(4_200L, mv.mv);
+        assertFalse(mv.convertedFromVolts);
+
+        // ColorOS 返回的 4 实际是 4V，必须转成 4000mV
+        PowerMath.VoltageSample volts = PowerMath.sanitizeVoltage(4L);
+        assertTrue(volts.isValid());
+        assertEquals(4_000L, volts.mv);
+        assertTrue(volts.convertedFromVolts);
+
+        // 0 / 负数 / 无效占位符直接拦截
+        assertFalse(PowerMath.sanitizeVoltage(0L).isValid());
+        assertFalse(PowerMath.sanitizeVoltage(-1L).isValid());
+        assertEquals(-1L, PowerMath.sanitizeVoltage(-1L).mv);
+
+        // 换算后仍越界：1V=1000mV、49V=49000mV、超大值
+        assertFalse(PowerMath.sanitizeVoltage(1L).isValid());
+        assertFalse(PowerMath.sanitizeVoltage(49L).isValid());
+        assertFalse(PowerMath.sanitizeVoltage(999_999L).isValid());
+
+        // 边界值
+        assertTrue(PowerMath.sanitizeVoltage(2_000L).isValid());
+        assertTrue(PowerMath.sanitizeVoltage(12_000L).isValid());
+        assertFalse(PowerMath.sanitizeVoltage(12_001L).isValid());
+    }
+
+    @Test
+    public void powerRequiresBothVoltageAndCurrent() {
+        PowerMath.VoltageSample valid = PowerMath.sanitizeVoltage(4_200L);
+        PowerMath.PowerSample power = PowerMath.computePower(valid, 2_000_000L);
+        assertTrue(power.isValid());
+        assertEquals(8.4, power.watt, EPS);
+
+        // 电压无效时绝不能输出 0W
+        PowerMath.PowerSample noVoltage =
+                PowerMath.computePower(PowerMath.sanitizeVoltage(0L), 2_000_000L);
+        assertFalse(noVoltage.isValid());
+        assertTrue(Double.isNaN(noVoltage.watt));
+
+        // 电流无效时同样不能输出 0W
+        PowerMath.PowerSample noCurrent =
+                PowerMath.computePower(valid, Long.MIN_VALUE);
+        assertFalse(noCurrent.isValid());
+        assertTrue(Double.isNaN(noCurrent.watt));
+
+        // 电压有效、电流为 0 是真实读数，允许输出 0W
+        PowerMath.PowerSample zeroCurrent = PowerMath.computePower(valid, 0L);
+        assertTrue(zeroCurrent.isValid());
+        assertEquals(0.0, zeroCurrent.watt, EPS);
     }
 
     @Test

@@ -100,10 +100,86 @@ public final class PowerMath {
     /**
      * 电池电压合理范围。下限留到 2V，覆盖低压保护/关机边缘；
      * 上限留到 12V，覆盖串联双电芯和高压直充节点，而不是只按单电芯 5V 封顶。
-     * 仍然能拦掉 ColorOS 的 EXTRA_VOLTAGE=4 这类垃圾值。
+     * 这里只做区间校验，单位换算由 {@link #sanitizeVoltage(long)} 负责。
      */
     public static boolean isPlausibleBatteryMv(long mv) {
         return mv >= 2_000L && mv <= 12_000L;
+    }
+
+    public enum SignalState {
+        VALID,
+        INVALID
+    }
+
+    /** 电压清洗结果：mv 为 -1 表示无效，convertedFromVolts 说明是否做了 V→mV 换算。 */
+    public static final class VoltageSample {
+        public final SignalState state;
+        public final long mv;
+        public final boolean convertedFromVolts;
+
+        private VoltageSample(SignalState state, long mv, boolean convertedFromVolts) {
+            this.state = state;
+            this.mv = mv;
+            this.convertedFromVolts = convertedFromVolts;
+        }
+
+        public boolean isValid() {
+            return state == SignalState.VALID;
+        }
+    }
+
+    /** 功率联合判定结果：watt 为 NaN 表示无效，绝不能当成 0W 输出。 */
+    public static final class PowerSample {
+        public final SignalState state;
+        public final double watt;
+
+        private PowerSample(SignalState state, double watt) {
+            this.state = state;
+            this.watt = watt;
+        }
+
+        public boolean isValid() {
+            return state == SignalState.VALID;
+        }
+    }
+
+    private static final VoltageSample INVALID_VOLTAGE =
+            new VoltageSample(SignalState.INVALID, -1L, false);
+    private static final PowerSample INVALID_POWER =
+            new PowerSample(SignalState.INVALID, Double.NaN);
+
+    /**
+     * 清洗厂商广播里的原始电压值。
+     *
+     * 顺序必须固定：
+     * 1) <=0 直接无效，避免 -1/0 占位符进入计算；
+     * 2) 0<raw<50 视为“伏特”上报，乘 1000 转 mV；
+     * 3) 最后再过 [2000,12000] mV 物理区间硬校验。
+     */
+    public static VoltageSample sanitizeVoltage(long raw) {
+        if (raw <= 0L) return INVALID_VOLTAGE;
+
+        long mv = raw;
+        boolean converted = false;
+        if (raw < 50L) {
+            mv = raw * 1000L;
+            converted = true;
+        }
+
+        if (!isPlausibleBatteryMv(mv)) return INVALID_VOLTAGE;
+        return new VoltageSample(SignalState.VALID, mv, converted);
+    }
+
+    /**
+     * 功率联合判定：只有电压和电流都有效时才计算。
+     *
+     * @param currentUa 电流 µA；无效用 Long.MIN_VALUE 表示
+     */
+    public static PowerSample computePower(VoltageSample voltage, long currentUa) {
+        if (voltage == null || !voltage.isValid() || currentUa == Long.MIN_VALUE) {
+            return INVALID_POWER;
+        }
+        return new PowerSample(SignalState.VALID, watt(voltage.mv, currentUa));
     }
 
     private static boolean containsIgnoreCase(String value, String needle) {

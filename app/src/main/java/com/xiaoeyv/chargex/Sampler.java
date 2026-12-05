@@ -221,8 +221,9 @@ public final class Sampler {
 
         int plugged = bat.plugged();
         int status = bat.status();
-        long mv = bat.voltageMv();
-        if (!PowerMath.isPlausibleBatteryMv(mv)) mv = -1;
+        PowerMath.VoltageSample officialVoltage =
+                PowerMath.sanitizeVoltage(bat.voltageMv());
+        long mv = officialVoltage.isValid() ? officialVoltage.mv : -1L;
         long tenths = bat.tempTenths();
         int curRaw = bat.currentNowUa();
         if (PowerMath.isInvalid(curRaw) || curRaw == 0) {
